@@ -1,0 +1,7 @@
+{
+  "_comment": "Areas to build water tiles for: [west, south, east, north]. Add a region and rerun scripts/build-water-tiles.mjs with its name.",
+  "nam-trung-bo": [106.3, 10.3, 109.5, 12.8],
+  "tay-bac": [102.1, 20.6, 105.4, 22.9],
+  "dong-bac": [104.3, 20.7, 108.1, 23.4],
+  "vietnam": [102.1, 8.3, 109.7, 23.5]
+}

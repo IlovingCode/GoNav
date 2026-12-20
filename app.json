@@ -1,0 +1,46 @@
+{
+  "configVersion": "v3",
+  "app": {
+    "appId": 1142945,
+    "appName": "GoNav",
+    "appType": "app",
+    "version": {
+      "code": 1,
+      "name": "0.1.0"
+    },
+    "icon": "icon.png",
+    "vender": "personal",
+    "description": "Turn-by-turn navigation for motorbike trips, routed via the phone's Zepp app"
+  },
+  "permissions": ["data:os.device.info", "device:os.geolocation", "device:os.local_storage"],
+  "runtime": {
+    "apiVersion": {
+      "compatible": "3.0",
+      "target": "3.0",
+      "minVersion": "3.0"
+    }
+  },
+  "debug": false,
+  "targets": {
+    "common": {
+      "module": {
+        "page": {
+          "pages": ["page/index.page"]
+        },
+        "app-side": {
+          "path": "app-side/index"
+        },
+        "setting": {
+          "path": "setting/index"
+        }
+      },
+      "platforms": [{ "st": "s" }],
+      "designWidth": 390
+    }
+  },
+  "i18n": {
+    "vi-VN": { "appName": "GoNav" },
+    "en-US": { "appName": "GoNav" }
+  },
+  "defaultLanguage": "en-US"
+}

@@ -1,0 +1,17 @@
+{
+  "name": "phuot-nav",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zepp OS turn-by-turn navigation for Amazfit Bip 6, routed through the Zepp app on iPhone",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "dev": "zeus dev",
+    "preview": "zeus preview",
+    "build": "zeus build"
+  },
+  "devDependencies": {
+    "@zeppos/device-types": "^4.0.0",
+    "@zeppos/zeus-cli": "^1.10.3",
+    "@zeppos/zml": "0.0.43"
+  }
+}
