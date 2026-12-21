@@ -101,8 +101,9 @@ function encodePolyline6(points) {
 }
 
 function fakeValhalla(calls) {
-  return async ({ url }) => {
-    const q = JSON.parse(decodeURIComponent(url.split('json=')[1]))
+  return async ({ url, body }) => {
+    if (url.includes('?')) throw new Error('route query must go in the body')
+    const q = JSON.parse(body)
     calls.push(q)
     const locs = q.locations
     const legs = []

@@ -6,26 +6,53 @@ import { PEN_UP } from '../shared/cells.js'
 // direction); the rider marker points along the real heading, so it stays right
 // while the map is still catching up.
 
-// colours after Google Maps' dark navigation theme
-const C = {
-  bg: 0x1a222d,
-  done: 0x5f6368,
-  ahead: 0x669df6,
-  me: 0x4285f4,
-  meEdge: 0xffffff,
-  rejoin: 0xfcad70,
-  water: 0x17304f,
-  waterLine: 0x1f4470,
-}
-// road classes (shared/water.js ROADS): [colour, width], drawn minor first so major
-// roads end on top
-const ROAD_STYLE = {
-  k: [0x4a3f33, 2],
-  u: [0x2c3542, 2],
-  t: [0x3a4452, 3],
-  s: [0x4a5564, 4],
-  p: [0x5b6675, 5],
-  m: [0x7a6d4f, 6],
+// view.theme picks the palette. Road classes (shared/water.js ROADS): [colour, width],
+// drawn minor first so major roads end on top.
+export const MAP_THEMES = {
+  // Google Maps' night style (bg #242f3e, roads #38414e, highways #746855, water
+  // #17263c); road classes step up from Google's road grey
+  dark: {
+    C: {
+      bg: 0x242f3e,
+      done: 0x5f6368,
+      ahead: 0x669df6,
+      me: 0x4285f4,
+      meEdge: 0xffffff,
+      rejoin: 0xfcad70,
+      water: 0x17263c,
+      waterLine: 0x1f3a5c,
+    },
+    roads: {
+      k: [0x544a3b, 2],
+      u: [0x38414e, 2],
+      t: [0x444d5c, 3],
+      s: [0x505a69, 4],
+      p: [0x5d6777, 5],
+      m: [0x746855, 6],
+    },
+  },
+  // Google Maps' day style: grey land, white streets, yellow main roads, blue water;
+  // a darker land than Google's so white streets still stand out in the sun
+  light: {
+    C: {
+      bg: 0xe3e1dc,
+      done: 0x9aa0a6,
+      ahead: 0x1a73e8,
+      me: 0x1a73e8,
+      meEdge: 0xffffff,
+      rejoin: 0xe8710a,
+      water: 0x9fcbf5,
+      waterLine: 0x7fb6ec,
+    },
+    roads: {
+      k: [0xcbb994, 2],
+      u: [0xffffff, 2],
+      t: [0xffffff, 3],
+      s: [0xffffff, 4],
+      p: [0xfde293, 5],
+      m: [0xf9c25c, 6],
+    },
+  },
 }
 const ROAD_ORDER = ['k', 'u', 't', 's', 'p', 'm']
 // zoomed out the small stuff is noise and draw calls: town streets fade into the
@@ -156,6 +183,7 @@ const RIDER_EDGE = roundCorners([[0, -26.8], [17.5, 15], [-17.5, 15]], 5, 3)
 
 export function drawMap(canvas, nav, state, view) {
   const { w, h, cx: ox, cy: oy, metersPerPx, rotation } = view
+  const { C, roads: ROAD_STYLE } = MAP_THEMES[view.theme] || MAP_THEMES.dark
   // the fill covers the whole canvas: no clear() needed first
   canvas.drawRect({ x1: 0, y1: 0, x2: w, y2: h, color: C.bg })
   if (!state || !state.pos) return

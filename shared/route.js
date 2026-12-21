@@ -6,8 +6,7 @@
 //   dist: number            total meters
 //   dur:  number            total seconds
 //   c:    number[]          delta-encoded [lat, lon] * 1e5 integers
-//   s:    [idx, type, modifier, exit, name, text?][]   maneuvers, idx = point index in c;
-//         text = ready-made instruction (Google routes)
+//   s:    [idx, type, modifier, exit, name][]   maneuvers, idx = point index in c
 //   v:    [idx, limit, estimated][]   speed limit runs from point idx on (limit 0 = unknown),
 //         see shared/speedlimit.js
 //   water: { l, a }         rivers and lakes near the route, added by the watch after a
@@ -43,5 +42,5 @@ export function decodeCoords(flat) {
 }
 
 export function decodeSteps(s) {
-  return s.map(([idx, type, modifier, exit, name, text]) => ({ idx, type, modifier, exit, name, text }))
+  return s.map(([idx, type, modifier, exit, name]) => ({ idx, type, modifier, exit, name }))
 }

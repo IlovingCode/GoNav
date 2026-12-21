@@ -7,7 +7,7 @@
 <style>
   /* Dev viewer for data/tiles: serve the project root (python3 -m http.server) and open /scripts/tile-viewer.html */
   :root {
-    --bg: #1a222d;
+    --bg: #242f3e;
     --panel: #0d1117;
     --fg: #e8eaed;
     --muted: #9aa0a6;
@@ -42,10 +42,10 @@
   <label><input type="checkbox" id="regions" checked> Khung vùng đã build</label>
   <div class="row" id="roadToggles"></div>
   <div class="legend">
-    <span><i style="background:#17304f;height:10px"></i>mặt nước</span>
-    <span><i style="background:#1f4470"></i>sông</span>
-    <span><i style="background:#1f4470;height:4px"></i>kênh</span>
-    <span><i style="background:#1f4470;height:2px"></i>rạch, suối</span>
+    <span><i style="background:#17263c;height:10px"></i>mặt nước</span>
+    <span><i style="background:#1f3a5c"></i>sông</span>
+    <span><i style="background:#1f3a5c;height:4px"></i>kênh</span>
+    <span><i style="background:#1f3a5c;height:2px"></i>rạch, suối</span>
     <span><i style="background:#9aa0a6;height:5px"></i>đường (sáng = lớn)</span>
   </div>
   <div class="stats" id="stats">Đang tải index…</div>
@@ -59,7 +59,7 @@
     ['tiles', 'Hiện tại'],
   ]
   let TILES = '../data/tiles'
-  const C = { bg: '#1a222d', water: '#17304f', line: '#1f4470', grid: '#2b3644', gridText: '#5f6b7a', region: '#669df6', empty: '#141b23' }
+  const C = { bg: '#242f3e', water: '#17263c', line: '#1f3a5c', grid: '#2b3644', gridText: '#5f6b7a', region: '#669df6', empty: '#141b23' }
   const WIDTH = { r: 6, c: 4, s: 2 }
   // road classes from scripts/build-tiles.mjs: colour, width, label
   const ROAD = {

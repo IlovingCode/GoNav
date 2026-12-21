@@ -14,10 +14,8 @@ import { buildCellFrom, projectTileData, tilesForCell } from '../shared/cells.js
 //   searchStatus   string
 //   avoidMotorway  'true' | 'false'                default true (motorbikes can't use cao tốc)
 //   lastPos        [lat, lon]                      last watch position
-//   googleKey      string                          optional Google Routes API key
-//   googleTwoWheeler 'true' | 'false'              default true: Google's motorbike mode
-//   routeStatus    string                          last routing note shown in settings
 //   speedAlert     'true' | 'false'                default true: speed limit sign + vibration
+//   theme          'auto' | 'light' | 'dark'       default auto: map colours by the sun
 
 function readJSON(settings, key, fallback) {
   try {
@@ -61,6 +59,10 @@ AppSideService(
         })
         return
       }
+      if (req.method === 'theme') {
+        res(null, { theme: this.settings.getItem('theme') || 'auto' })
+        return
+      }
       if (req.method !== 'route') return
       this.route(req.params || {}).then(
         (result) => res(null, result),
@@ -73,28 +75,18 @@ AppSideService(
       const settings = this.settings
       if (from) settings.setItem('lastPos', JSON.stringify(from))
       const dest = readJSON(settings, 'dest', null)
-      if (!dest) throw new Error('Chưa chọn điểm đến. Mở app Zepp › cài đặt của app')
+      // no destination (never picked, or the trip was ended in the settings): the watch
+      // drops any route it still holds
+      if (!dest) return { noDest: true, error: 'Chưa chọn điểm đến. Mở app Zepp › cài đặt của app' }
 
       const avoid = settings.getItem('avoidMotorway') !== 'false'
-      const key = (settings.getItem('googleKey') || '').trim()
-      const google = key ? { key, twoWheeler: settings.getItem('googleTwoWheeler') !== 'false' } : null
-      const provider = google ? (google.twoWheeler ? 'g2' : 'g4') : 'v'
-      const id = `${dest.id}|${avoid ? 'a' : 'm'}|${provider}`
+      const id = `${dest.id}|${avoid ? 'a' : 'm'}|v`
       if (have === id) return { unchanged: true }
 
       const stops = dest.stops || [{ lat: dest.lat, lon: dest.lon, name: dest.name }]
       const offset = Math.min(Math.max(0, stopsPassed || 0), stops.length - 1)
       const fetch = (o) => this.fetch(o)
-      let route
-      try {
-        route = await fetchRoute(fetch, from, stops.slice(offset), avoid, offset, google)
-        settings.setItem('routeStatus', google ? 'Tuyến gần nhất: Google ✓' : '')
-      } catch (e) {
-        if (!google) throw e
-        // bad key, quota, Google down…: still get the rider a route
-        settings.setItem('routeStatus', `${e.message}. Đã dùng Valhalla thay thế`)
-        route = await fetchRoute(fetch, from, stops.slice(offset), avoid, offset)
-      }
+      const route = await fetchRoute(fetch, from, stops.slice(offset), avoid, offset)
       if (settings.getItem('speedAlert') !== 'false') {
         try {
           route.v = await fetchSpeedLimits(fetch, decodeCoords(route.c))
@@ -174,7 +166,11 @@ AppSideService(
 
     onSettingsChange({ key }) {
       if (key === 'query') return this.search()
-      if (key === 'dest' || key === 'avoidMotorway' || key === 'googleKey' || key === 'googleTwoWheeler' || key === 'speedAlert') {
+      if (key === 'theme') {
+        this.call({ method: 'theme', params: { theme: this.settings.getItem('theme') || 'auto' } }).catch(() => {})
+        return
+      }
+      if (key === 'dest' || key === 'avoidMotorway' || key === 'speedAlert') {
         // only reaches the watch if the nav page is open and has talked to us
         this.call({ method: 'dest' }).catch(() => {})
       }

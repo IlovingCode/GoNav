@@ -13,7 +13,7 @@ function parseBody(res) {
   return typeof res.body === 'string' ? JSON.parse(res.body) : res.body
 }
 
-// Encoded polyline: Valhalla uses 6 decimals, Google 5
+// Encoded polyline, 6 decimals for Valhalla
 export function decodePolyline(str, factor) {
   const out = []
   let index = 0
@@ -194,15 +194,7 @@ function stopIndices(points, stops) {
 
 // stops: [{lat, lon, name, via?}] still ahead, destination last.
 // offset: how many stops of the full trip were already passed (echoed back as w0).
-// google: { key, twoWheeler } to route with the user's Google Routes API key.
-export async function fetchRoute(fetch, from, stops, avoidMotorway, offset = 0, google = null) {
-  if (google && google.key) {
-    // Google has no length limit, only 25 intermediates per request
-    const chunk = stops.slice(0, GOOGLE_MAX_INTERMEDIATES + 1)
-    const route = await googleRoute(fetch, google, from, chunk, avoidMotorway)
-    return finishRoute(route, from, stops, chunk, offset)
-  }
-
+export async function fetchRoute(fetch, from, stops, avoidMotorway, offset = 0) {
   let take = stops.length
   while (take > 1 && straightLength(from, stops.slice(0, take)) * DETOUR > CHUNK_M) take--
 
@@ -235,7 +227,6 @@ function finishRoute(route, from, stops, chunk, offset, corridorEnd) {
     last[1] = stop && !stop.via ? 'waypoint' : 'continue'
     last[2] = 'straight'
     last[4] = stop && !stop.via ? stop.name || '' : ''
-    last.length = 5 // drop Google's instruction text, it described the real arrival
     const rest = straightLength([end.lat, end.lon], stops.slice(chunk.length)) * DETOUR
     result.partial = true
     result.rest = Math.round(rest)
@@ -262,10 +253,13 @@ async function valhallaRoute(fetch, from, stops, avoidMotorway) {
     costing_options: { motor_scooter: { top_speed: 70 } },
     directions_options: { units: 'kilometers', language: 'vi-VN' },
   }
+  // POST, not ?json=: the Zepp app on iPhone encodes the URL again and Valhalla then
+  // "Failed to parse json request"
   const res = await fetch({
-    url: `${VALHALLA}?json=${encodeURIComponent(JSON.stringify(query))}`,
-    method: 'GET',
-    headers: { 'User-Agent': USER_AGENT },
+    url: VALHALLA,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
+    body: JSON.stringify(query),
   })
   const data = parseBody(res)
   if (!data || !data.trip) {
@@ -293,117 +287,7 @@ async function valhallaRoute(fetch, from, stops, avoidMotorway) {
   }
 }
 
-// --- Google Routes API (optional, user's own key) ---
-// TWO_WHEELER is billed as "Compute Routes Enterprise" (1,000 free requests/month);
-// DRIVE without it is "Essentials" (10,000 free/month).
-const GOOGLE_ROUTES = 'https://routes.googleapis.com/directions/v2:computeRoutes'
-const GOOGLE_MAX_INTERMEDIATES = 25
-const GOOGLE_FIELDS = [
-  'routes.distanceMeters',
-  'routes.duration',
-  'routes.legs.steps.polyline.encodedPolyline',
-  'routes.legs.steps.navigationInstruction',
-].join(',')
-
-const GOOGLE_MANEUVERS = {
-  DEPART: ['depart', ''],
-  STRAIGHT: ['continue', 'straight'],
-  NAME_CHANGE: ['new name', 'straight'],
-  TURN_SLIGHT_LEFT: ['turn', 'slight left'],
-  TURN_LEFT: ['turn', 'left'],
-  TURN_SHARP_LEFT: ['turn', 'sharp left'],
-  UTURN_LEFT: ['turn', 'uturn'],
-  TURN_SLIGHT_RIGHT: ['turn', 'slight right'],
-  TURN_RIGHT: ['turn', 'right'],
-  TURN_SHARP_RIGHT: ['turn', 'sharp right'],
-  UTURN_RIGHT: ['turn', 'uturn'],
-  RAMP_LEFT: ['on ramp', 'slight left'],
-  RAMP_RIGHT: ['on ramp', 'slight right'],
-  MERGE: ['merge', 'straight'],
-  FORK_LEFT: ['fork', 'slight left'],
-  FORK_RIGHT: ['fork', 'slight right'],
-  FERRY: ['ferry', 'straight'],
-  FERRY_TRAIN: ['ferry', 'straight'],
-  ROUNDABOUT_LEFT: ['roundabout', 'left'],
-  ROUNDABOUT_RIGHT: ['roundabout', 'right'],
-}
-
-// Google's own Vietnamese text is kept (first line only; later lines are hints
-// like "Đi qua Circle K"). Street names live only inside that text.
-export function googleSegments(route, stopNames = []) {
-  const segments = []
-  route.legs.forEach((leg, legIdx) => {
-    let end = null
-    for (const step of leg.steps || []) {
-      const points = decodePolyline((step.polyline && step.polyline.encodedPolyline) || '', 1e5)
-      if (!points.length) continue
-      const nav = step.navigationInstruction || {}
-      const [type, modifier] = GOOGLE_MANEUVERS[nav.maneuver] || ['continue', 'straight']
-      const text = (nav.instructions || '').split('\n')[0].trim()
-      if (legIdx > 0 && type === 'depart' && segments.length) {
-        segments[segments.length - 1].points.push(...points.slice(1))
-      } else {
-        segments.push({ points, step: [type, modifier, 0, '', text] })
-      }
-      end = points[points.length - 1]
-    }
-    if (!end) return
-    const lastLeg = legIdx === route.legs.length - 1
-    segments.push({
-      points: [end],
-      step: lastLeg ? ['arrive', '', 0, ''] : ['waypoint', 'straight', 0, stopNames[legIdx] || ''],
-    })
-  })
-  return segments
-}
-
-async function googleRoute(fetch, google, from, stops, avoidMotorway) {
-  const latLng = (lat, lon) => ({ location: { latLng: { latitude: lat, longitude: lon } } })
-  const last = stops.length - 1
-  const body = {
-    origin: latLng(from[0], from[1]),
-    destination: latLng(stops[last].lat, stops[last].lon),
-    intermediates: stops.slice(0, last).map((s) => ({ ...latLng(s.lat, s.lon), via: !!s.via })),
-    travelMode: google.twoWheeler ? 'TWO_WHEELER' : 'DRIVE',
-    routeModifiers: { avoidHighways: !!avoidMotorway },
-    languageCode: 'vi',
-    units: 'METRIC',
-  }
-  const res = await fetch({
-    url: GOOGLE_ROUTES,
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Goog-Api-Key': google.key,
-      'X-Goog-FieldMask': GOOGLE_FIELDS,
-    },
-    body: JSON.stringify(body),
-  })
-  const data = parseBody(res)
-  if (!data || data.error || !data.routes || !data.routes.length) {
-    const msg = data && data.error ? data.error.message || data.error.status : 'không có tuyến'
-    throw new Error(`Google: ${msg}`)
-  }
-  const r = data.routes[0]
-  const legStops = stops.filter((s, i) => i < last && !s.via).map((s) => s.name || '')
-  const segments = googleSegments(r, legStops)
-  let tolerance = 6
-  let built = buildRoute(segments, tolerance)
-  while (built.points.length > MAX_POINTS) {
-    tolerance *= 2
-    built = buildRoute(segments, tolerance)
-  }
-  return {
-    dist: r.distanceMeters || 0,
-    dur: parseFloat(r.duration) || 0,
-    c: encodeCoords(built.points),
-    s: built.steps,
-    points: built.points,
-    by: 'google',
-  }
-}
-
-// --- Speed limits along a route (any provider) ---
+// --- Speed limits along a route ---
 // Valhalla map-matches the route points and reports per edge: OSM speed_limit
 // (often missing in VN), road density, one-way and lanes; shared/speedlimit.js
 // turns that into limits. Done in pieces to stay under the public server's limits.
@@ -455,10 +339,28 @@ export async function fetchSpeedLimits(fetch, points) {
 
 // Nominatim finds Vietnamese place names far better than Photon (Photon matched
 // "Đồng Văn" to streets named "Phạm Văn Đồng"). Policy: identify the app, <= 1 req/s.
+// The Zepp app on iPhone may encode the URL again, so "vũng tàu" reaches Nominatim as
+// "v%C5%A9ng%20t%C3%A0u" literally and finds nothing. When the plain query finds
+// nothing, ask again without tones and with commas for spaces: nothing left to encode.
+export function plainQuery(query) {
+  return query
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, (c) => (c === 'đ' ? 'd' : 'D'))
+    .replace(/[^A-Za-z0-9.-]+/g, ',')
+    .replace(/^,+|,+$/g, '')
+}
+
 export async function searchPlaces(fetch, query) {
-  const url = `${NOMINATIM}?q=${encodeURIComponent(query)}&format=jsonv2&limit=8&countrycodes=vn&accept-language=vi`
-  const data = parseBody(await fetch({ url, method: 'GET', headers: { 'User-Agent': USER_AGENT } }))
-  return (Array.isArray(data) ? data : []).map((r) => {
+  const ask = async (q) => {
+    const url = `${NOMINATIM}?q=${q}&format=jsonv2&limit=8&countrycodes=vn&accept-language=vi`
+    const data = parseBody(await fetch({ url, method: 'GET', headers: { 'User-Agent': USER_AGENT } }))
+    return Array.isArray(data) ? data : []
+  }
+  let data = await ask(encodeURIComponent(query))
+  const plain = plainQuery(query)
+  if (!data.length && plain && plain !== encodeURIComponent(query)) data = await ask(plain)
+  return data.map((r) => {
     const parts = (r.display_name || '').split(', ').filter((p) => p !== 'Việt Nam' && !/^\d{5,6}$/.test(p))
     const name = r.name || parts[0] || query
     return {

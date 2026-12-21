@@ -37,7 +37,8 @@ iPhone (app Zepp)                                Đồng hồ Bip 6
 
   Đi thẳng qua chỗ đường đổi tên thì không rung. Hai cảnh báo trùng lúc thì báo rẽ được ưu tiên, cảnh báo tốc độ được nhắc lại ở lần GPS sau.
 - **Mất kết nối điện thoại:** lộ trình đã lưu trên đồng hồ vẫn dùng được. Chỉ không tính lại được khi đi sai.
-- Chạm vào bản đồ để đổi mức zoom.
+- Bản đồ tự zoom theo tốc độ: dưới 20 km/h 1 m/px, 20–50 km/h 2 m/px, 50–80 km/h 3 m/px, trên 80 km/h 4 m/px.
+  Vượt mốc 10 km/h mới zoom ra, xuống dưới mốc thì zoom vào lại ngay.
 
 ## Cài lên đồng hồ
 
@@ -50,7 +51,8 @@ iPhone (app Zepp)                                Đồng hồ Bip 6
 
 ## Sử dụng
 
-1. App Zepp → Hồ sơ → Bip 6 → App → GoNav → **Cài đặt**. Ô nhập nhận 3 kiểu:
+1. Mở GoNav trên đồng hồ trước: phần chạy trên điện thoại (tìm địa điểm, tính đường) chỉ chạy khi app trên đồng hồ đang mở.
+   Rồi vào app Zepp → Hồ sơ → Bip 6 → App → GoNav → **Cài đặt**. Ô nhập nhận 3 kiểu:
    - **Tên địa điểm**, ví dụ "Đồng Văn".
    - **Toạ độ**: nhấn giữ một điểm trên Google Maps rồi sao chép dòng `21.0285, 105.8542`.
    - **Link Google Maps**: lên lộ trình trong Google Maps (thêm điểm dừng, kéo đường xanh sang đường muốn đi),
@@ -58,7 +60,7 @@ iPhone (app Zepp)                                Đồng hồ Bip 6
      App đọc các điểm dừng và điểm kéo tuyến, rồi tính đường xe máy đi qua đúng các điểm đó.
      Tuyến sẽ khớp với tuyến bạn đã chọn, nhưng không trùng từng mét với Google, vì Google không cho lấy hình dạng tuyến miễn phí.
      Điểm xuất phát trong link được bỏ qua, vì app luôn tính từ vị trí hiện tại.
-2. Mở GoNav trên đồng hồ, chờ GPS bắt sóng. Lộ trình sẽ được tải về.
+2. Chờ đồng hồ bắt GPS (ra chỗ thoáng). Lộ trình sẽ được tải về.
 3. Nên mở app Zepp trên iPhone trước khi đi để side service chạy.
 
 ## Biển giới hạn tốc độ
@@ -74,28 +76,6 @@ trong khoảng 3–5 km/h (giới hạn 40–50: vượt 3; 60–70: vượt 4; 
 - Thông tư 38/2024 đã được sửa đổi bởi Thông tư 09/2025/TT-BXD. Các con số trên chưa được đối chiếu với văn bản sửa đổi.
 - Chỉ để nhắc nhở: không có biển tạm thời, công trường hay đoạn nguy hiểm. **Luôn theo biển thật.**
 - Tắt được trong cài đặt (**Biển tốc độ + rung khi chạy quá**).
-
-## Tính đường bằng Google (tuỳ chọn)
-
-Mặc định app dùng Valhalla (miễn phí). Nếu nhập Google Routes API key trong cài đặt:
-- App tính đường bằng Google, có chế độ xe máy `TWO_WHEELER` (Việt Nam được hỗ trợ, Google ghi là bản thử nghiệm).
-- Đồng hồ hiện câu chỉ dẫn tiếng Việt của Google.
-- Nếu Google lỗi (key sai, hết hạn mức…), app tự quay về Valhalla. Lý do hiện trong phần cài đặt.
-
-Hạn mức miễn phí mỗi tháng: chế độ xe máy **1.000 lần**, chế độ ô tô + tránh cao tốc **10.000 lần**.
-Mỗi lần chọn điểm đến hoặc tính lại do đi sai đường là 1 lần.
-
-Cách lấy key:
-1. Vào <https://console.cloud.google.com>, đăng nhập Gmail, tạo project mới (ví dụ `phuot-nav`).
-2. **Billing**: liên kết tài khoản thanh toán và thêm thẻ Visa/Mastercard. Google bắt buộc bước này kể cả khi chỉ dùng trong hạn mức miễn phí.
-3. **APIs & Services → Library**: tìm **Routes API**, bấm **Enable**.
-4. **APIs & Services → Credentials → Create credentials → API key**, rồi copy key.
-5. Mở key vừa tạo, ở **API restrictions** chọn **Restrict key → Routes API**, rồi Save.
-   Bước này giúp lộ key thì người khác cũng chỉ dùng được Routes API.
-6. Phòng mất tiền:
-   - **Billing → Budgets & alerts**: tạo ngân sách 1 USD có báo email. Ngân sách chỉ báo, không tự chặn.
-   - **APIs & Services → Routes API → Quotas**: hạ hạn mức số request mỗi ngày xuống thấp, ví dụ 30. Bước này mới thật sự chặn.
-7. Dán key vào app Zepp → GoNav → Cài đặt → **Google Routes API key**.
 
 ## Phát triển
 

@@ -41,9 +41,7 @@ AppSettingsPage({
     const status = storage.getItem('searchStatus') || ''
     const avoid = storage.getItem('avoidMotorway') !== 'false'
     const speedAlert = storage.getItem('speedAlert') !== 'false'
-    const googleKey = storage.getItem('googleKey') || ''
-    const twoWheeler = storage.getItem('googleTwoWheeler') !== 'false'
-    const routeStatus = storage.getItem('routeStatus') || ''
+    const theme = storage.getItem('theme') || 'auto'
 
     const pick = (place) => {
       storage.setItem('dest', JSON.stringify({ ...place, t: Date.now() }))
@@ -63,12 +61,27 @@ AppSettingsPage({
           )
         : null,
       line({ fontSize: '13px', color: '#888', marginTop: '6px' }, 'Mở app trên đồng hồ để tải lộ trình mới.'),
+      dest
+        ? View({ style: { marginTop: '10px' } }, [
+            Button({
+              label: 'Kết thúc chuyến đi',
+              style: { fontSize: '14px', borderRadius: '16px', background: '#e8eaed', color: '#c5221f' },
+              // the watch drops its saved route the next time it asks (app-side route())
+              onClick: () => storage.setItem('dest', ''),
+            }),
+          ])
+        : null,
 
       View({ style: { marginTop: '20px' } }, [
         TextInput({
           label: 'Tìm địa điểm, dán toạ độ hoặc link Google Maps',
           placeholder: 'VD: Đồng Văn  ·  23.2786, 105.3626  ·  https://maps.app.goo.gl/…',
-          onChange: (value) => storage.setItem('query', JSON.stringify({ q: value, t: Date.now() })),
+          onChange: (value) => {
+            // the side service answers only while GoNav is open on the watch; until it
+            // replaces this, say so instead of showing nothing
+            storage.setItem('searchStatus', 'Đang gửi… Nếu đứng mãi: mở GoNav trên đồng hồ rồi tìm lại')
+            storage.setItem('query', JSON.stringify({ q: value, t: Date.now() }))
+          },
         }),
       ]),
       status ? line({ fontSize: '14px', color: '#888', marginTop: '8px' }, status) : null,
@@ -94,6 +107,32 @@ AppSettingsPage({
         'Viền đỏ: theo dữ liệu biển báo. Viền xám: ước tính theo Thông tư 38/2024 (đường núi hầu như không có dữ liệu). Chỉ để nhắc, luôn theo biển thật.',
       ),
 
+      line({ fontSize: '14px', color: '#888', marginTop: '20px' }, 'MÀU BẢN ĐỒ', true),
+      View(
+        { style: { display: 'flex', flexDirection: 'row', marginTop: '6px' } },
+        [
+          ['auto', 'Tự động'],
+          ['light', 'Sáng'],
+          ['dark', 'Tối'],
+        ].map(([value, label]) =>
+          Button({
+            label,
+            style: {
+              fontSize: '14px',
+              marginRight: '8px',
+              borderRadius: '16px',
+              background: theme === value ? '#1a73e8' : '#e8eaed',
+              color: theme === value ? '#ffffff' : '#202124',
+            },
+            onClick: () => storage.setItem('theme', value),
+          }),
+        ),
+      ),
+      line(
+        { fontSize: '12px', color: '#999', marginTop: '4px' },
+        'Tự động: nền sáng ban ngày, nền tối từ lúc mặt trời lặn, tính theo vị trí GPS.',
+      ),
+
       line({ fontSize: '14px', color: '#888', marginTop: '20px' }, 'CÁC KIỂU RUNG', true),
       lines({ fontSize: '13px', color: '#444', marginTop: '4px' }, [
         '1 nhịp dài: còn ~10 giây tới chỗ rẽ / điểm dừng / điểm đến (80–200 m theo tốc độ)',
@@ -106,39 +145,15 @@ AppSettingsPage({
         ? line({ fontSize: '14px', color: '#888', marginTop: '20px' }, 'GẦN ĐÂY', true)
         : null,
       ...recent.map((p) => placeRow(p, pick, dest && p.id === dest.id)),
-
-      line({ fontSize: '14px', color: '#888', marginTop: '28px' }, 'TÍNH ĐƯỜNG BẰNG GOOGLE', true),
-      line(
-        { fontSize: '13px', color: '#666', marginTop: '4px' },
-        googleKey
-          ? `Đang dùng Google (key …${googleKey.slice(-4)}). Xoá key để quay lại Valhalla miễn phí.`
-          : 'Không bắt buộc. Để trống thì dùng Valhalla (miễn phí). Cách lấy key: xem README.',
-      ),
-      View({ style: { marginTop: '8px' } }, [
-        TextInput({
-          label: 'Google Routes API key',
-          placeholder: 'AIza…',
-          onChange: (value) => storage.setItem('googleKey', (value || '').trim()),
-        }),
-      ]),
-      googleKey
-        ? View({ style: { marginTop: '8px' } }, [
-            Toggle({
-              label: 'Chế độ xe máy của Google (1.000 lần miễn phí/tháng)',
-              value: twoWheeler,
-              onChange: (value) => storage.setItem('googleTwoWheeler', String(value)),
+      recent.length
+        ? View({ style: { marginTop: '12px' } }, [
+            Button({
+              label: 'Xoá hết Gần đây',
+              style: { fontSize: '14px', borderRadius: '16px', background: '#e8eaed', color: '#c5221f' },
+              onClick: () => storage.setItem('recent', '[]'),
             }),
           ])
         : null,
-      googleKey
-        ? line(
-            { fontSize: '12px', color: '#999', marginTop: '4px' },
-            twoWheeler
-              ? 'Chế độ xe máy của Google đang thử nghiệm (beta): đôi khi thiếu thông tin đường.'
-              : 'Chế độ ô tô + tránh cao tốc (10.000 lần miễn phí/tháng).',
-          )
-        : null,
-      routeStatus ? line({ fontSize: '13px', color: '#c60', marginTop: '6px' }, routeStatus) : null,
     ].filter(Boolean))
   },
 })

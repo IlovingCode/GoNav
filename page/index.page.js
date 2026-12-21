@@ -34,6 +34,7 @@ const SCENES = {
 import { instruction, formatDistance, formatDuration, formatClock, compassName } from '../shared/text.js'
 import { drawManeuver, drawPointer } from './arrow.js'
 import { drawMap, routeBearing } from './map.js'
+import { isDaylight } from '../shared/sun.js'
 import { FAKE_DRIVE } from './dev.js'
 
 const ROUTE_FILE = 'route.json'
@@ -63,10 +64,9 @@ const EXTEND_EVERY_MS = 60000
 const FIX_LOST_MS = 3000
 
 const W = px(390)
-const ARROW = px(84)
 const H = px(450)
-// rider sits low in the map area so more of the road ahead is visible
-const RIDER_Y = px(320)
+// rider sits low, just above the next-turn block, so more of the road ahead is visible
+const RIDER_Y = px(280)
 // map turns and zooms towards its targets gradually, like Google Maps: an animation
 // ticking every VIEW_TICK_MS covers VIEW_EASE of what is left each tick, until within
 // ROTATE_DONE_DEG / ZOOM_DONE. Without animation the map is drawn only on a new fix.
@@ -94,26 +94,63 @@ const REDRAW_TURN_DEG = 2
 const ROTATE_MIN_KMH = 5
 // on route, aim the map at the road this far ahead instead of the raw GPS course
 const ROTATE_AHEAD_M = 40
-const SIGN = px(56)
-// tucked into the rounded bottom-left corner of the screen
+// After Google Maps on a watch, on dim panels so a road under the text doesn't hurt reading:
+//   top:    "time · distance · arrival" on one line
+//   left:   speed limit sign, current speed in a blue disc under it
+//   bottom: turn arrow + distance to the turn (amber), the street or instruction under it
+// Content keeps CORNER_PAD from the screen edges near its rounded corners.
+const CORNER_PAD = px(30)
+const TOP_Y = px(8)
+const TOP_SIZE = px(22)
+const TOP_H = px(30)
+const SIGN = px(64)
 const SIGN_X = px(14)
-// dim panels behind the text: 0 = clear, 255 = solid COLOR.panel
-const PANEL_ALPHA = 102 // 40%
-const PANEL_PAD = px(8)
-// height of the lost-connection warning pill
-const CONN_H = px(34)
-// panels: rounded cards this far in from the screen edges
-const R = px(22)
-// distance to the turn (36 px text), then the instruction under it, up to two lines
-const DIST_H = px(42)
-const INSTR_Y = px(8) + DIST_H
-const INSTR_SIZE = px(20)
+const SIGN_Y = px(130)
+const SIGN_SIZE = px(28)
+const SPEED_Y = SIGN_Y + SIGN + px(10)
+const SPEED_SIZE = px(28)
+const KMH_SIZE = px(13)
+// next turn: arrow and distance on one row, the street (one line) under it, down against
+// the bottom edge (centered text stays clear of the rounded corners). A status message
+// has no arrow row and takes that room too (setStatus). The arrow is fixed: a CANVAS
+// can't be moved with prop.MORE on this firmware.
+const ARROW = px(56)
+const DIST_SIZE = px(43)
+const INSTR_SIZE = px(30)
+// a longer instruction: smaller on one line, then two lines smaller still (fitInstr)
+const INSTR_SMALL = px(24)
+const INSTR_TWO_LINES = px(20)
+const INSTR_W = W - 2 * CORNER_PAD
+const INSTR_H = px(40)
+const BOTTOM_PAD = px(12)
+const INSTR_Y = H - BOTTOM_PAD - INSTR_H
+// a little room between the arrow row and the street under it
+const TURN_Y = INSTR_Y - ARROW - px(6)
+// arrow + distance roughly centered for a typical distance ("150 m"); not re-centered
+// per text since the arrow can't move
+const TURN_X = Math.round((W - ARROW - px(10) - px(134)) / 2)
+const DIST_X = TURN_X + ARROW + px(10)
+// dim panels, square, flush against the screen edges (colour and alpha from the theme)
+const PANEL_PAD = px(10)
+// lost-connection warning pill (two lines), under the top line
 const INSET = px(6)
-// top of the two bottom panels (sign + speed, remaining)
-const BOTTOM_PANEL_Y = px(370)
-const SIGN_Y = px(380)
-// Google Maps dark theme greys/accents; the sign keeps a road-sign red
-const COLOR = { text: 0xe8eaed, sub: 0x9aa0a6, warn: 0xfcad70, dim: 0x5f6368, red: 0xe02020, over: 0xf28b82, panel: 0x0d1117 }
+const CONN_SIZE = px(24)
+const CONN_H = px(68)
+const CONN_Y = TOP_Y + TOP_H + px(6)
+// Google Maps' greys and accents for night and day; the sign keeps a road-sign red.
+// panelAlpha: 0 = clear, 255 = solid panel. Map colours: map.js MAP_THEMES.
+const UI_THEMES = {
+  dark: { text: 0xe8eaed, sub: 0x9aa0a6, warn: 0xfcad70, dist: 0xf9ab00, dim: 0x5f6368, red: 0xe02020, speed: 0x1a73e8, panel: 0x0d1117, panelAlpha: 102 },
+  light: { text: 0x202124, sub: 0x5f6368, warn: 0xb06000, dist: 0xe37400, dim: 0x9aa0a6, red: 0xe02020, speed: 0x1a73e8, panel: 0xffffff, panelAlpha: 179 },
+}
+// the current theme's colours (applyTheme)
+let COLOR = UI_THEMES.dark
+// how often 'auto' looks at the sun again
+const THEME_CHECK_MS = 60000
+// The theme picked in the settings is asked once when the page opens; the phone's side
+// service may still be starting then, so a failed ask is retried this often until it
+// answers. Later changes arrive as a push from the phone (onCall).
+const THEME_RETRY_MS = 3000
 
 // A cell as received (plain arrays: ~16 bytes a number in QuickJS) packed into 16-bit
 // integer arrays (2 bytes; offsets inside a cell always fit), one per draw style:
@@ -208,6 +245,12 @@ Page(
       cellAskedAt: 0,
       connected: true,
       askedFrom: null,
+      // 'auto' | 'light' | 'dark' from the settings, and the theme shown
+      themeMode: 'auto',
+      theme: 'dark',
+      themeCheckedAt: 0,
+      // last setStatus() message, to redraw it in a new theme
+      statusArgs: null,
       lastExtend: 0,
       arrowKey: '',
       signKey: '',
@@ -255,7 +298,9 @@ Page(
       this.fixWatchdog = setInterval(() => {
         if (this.state.lastFixAt && Date.now() - this.state.lastFixAt > FIX_LOST_MS) this.lostFix()
         this.checkConnection()
+        if (Date.now() - this.state.themeCheckedAt > THEME_CHECK_MS) this.checkTheme()
       }, 1000)
+      this.askTheme()
       this.geo.onChange(this.onGeo)
       this.geo.start()
       if (FAKE_DRIVE.kmh) this.startFakeDrive()
@@ -299,96 +344,107 @@ Page(
     buildUI() {
       // full-screen map first so everything else is drawn on top of it
       this.mapCanvas = createWidget(widget.CANVAS, { x: 0, y: 0, w: W, h: H })
-      // dim panels between the map and the text, so a route running under the text
-      // doesn't make it hard to read
-      const panel = (x, y, w, h, radius) =>
-        createWidget(widget.FILL_RECT, { x, y, w, h, radius, color: COLOR.panel, alpha: PANEL_ALPHA })
-      // edge to edge at the top, as tall as the text in it (fitTop); the screen's own
-      // rounded corners round it off
-      // three separate rounded cards, inset from the screen edges
-      this.topPanel = panel(INSET, INSET, W - 2 * INSET, px(92), R)
-      // the two bottom ones keep their place and height; their width follows the text
-      this.speedPanel = panel(INSET, BOTTOM_PANEL_Y, px(152), H - BOTTOM_PANEL_Y - INSET, R)
-      this.footPanel = panel(px(214), BOTTOM_PANEL_Y, W - INSET - px(214), H - BOTTOM_PANEL_Y - INSET, R)
+      const panel = (x, y, w, h) => createWidget(widget.FILL_RECT, { x, y, w, h, color: COLOR.panel, alpha: COLOR.panelAlpha })
+      // top band and the block under the next turn; the signs stand on the map
+      this.panels = [panel(0, 0, W, TOP_Y + TOP_H + px(4))]
+      // starts a bit inside the arrow row: arrow and digits don't reach its top
+      this.panels.push(panel(0, TURN_Y + px(4), W, H - TURN_Y - px(4)))
 
-      // compact top bar so most of the screen is map: arrow, distance, instruction
-      // vertically centered on the distance + first instruction line beside it
-      this.arrowCanvas = createWidget(widget.CANVAS, { x: px(8), y: px(5), w: ARROW, h: ARROW })
-      this.distText = createWidget(widget.TEXT, {
-        x: px(100),
-        y: px(8),
-        w: px(282),
-        h: DIST_H,
+      // remaining time, distance and arrival, one line across the top
+      this.footText = createWidget(widget.TEXT, {
+        x: CORNER_PAD,
+        y: TOP_Y,
+        w: W - 2 * CORNER_PAD,
+        h: TOP_H,
         color: COLOR.text,
-        text_size: px(36),
+        text_size: TOP_SIZE,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text_style: text_style.ELLIPSIS,
+        text: '',
+      })
+
+      // speed limit sign on the left: red ring = known limit, grey ring = estimated from
+      // the law (no sign data for this road)
+      this.signCanvas = createWidget(widget.CANVAS, { x: SIGN_X, y: SIGN_Y, w: SIGN, h: SIGN })
+      // the font's metrics leave the number ~2 px up of the ring's center
+      this.signText = createWidget(widget.TEXT, {
+        x: SIGN_X,
+        y: SIGN_Y + px(2),
+        w: SIGN,
+        h: SIGN,
+        color: 0x000000,
+        text_size: SIGN_SIZE,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: '',
+      })
+      // current speed under it, white on a blue disc (red when over the limit); a CIRCLE
+      // widget, not a canvas: a fourth canvas on the page fails on this firmware
+      this.speedDisc = createWidget(widget.CIRCLE, { center_x: SIGN_X + SIGN / 2, center_y: SPEED_Y + SIGN / 2, radius: SIGN / 2, color: COLOR.speed })
+      this.speedDisc.setProperty(prop.VISIBLE, false)
+      this.speedText = createWidget(widget.TEXT, {
+        x: SIGN_X,
+        y: SPEED_Y + px(6),
+        w: SIGN,
+        h: px(34),
+        color: 0xffffff,
+        text_size: SPEED_SIZE,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: '',
+      })
+      this.kmhText = createWidget(widget.TEXT, {
+        x: SIGN_X,
+        y: SPEED_Y + px(38),
+        w: SIGN,
+        h: px(16),
+        color: 0xffffff,
+        text_size: KMH_SIZE,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: '',
+      })
+
+      // next turn at the bottom, centered: arrow + distance, then the instruction
+      this.arrowCanvas = createWidget(widget.CANVAS, { x: TURN_X, y: TURN_Y, w: ARROW, h: ARROW })
+      this.distText = createWidget(widget.TEXT, {
+        x: DIST_X,
+        y: TURN_Y,
+        w: W - DIST_X - px(8),
+        h: ARROW,
+        color: COLOR.dist,
+        text_size: DIST_SIZE,
         align_h: align.LEFT,
         align_v: align.CENTER_V,
         text: '',
       })
       this.instrText = createWidget(widget.TEXT, {
-        x: px(100),
+        x: CORNER_PAD,
         y: INSTR_Y,
-        w: px(282),
-        // two lines with room for descenders (g, y)
-        h: px(58),
+        w: INSTR_W,
+        // up to two lines with room for descenders (g, y)
+        h: INSTR_H,
         color: COLOR.text,
         text_size: INSTR_SIZE,
-        align_h: align.LEFT,
+        align_h: align.CENTER_H,
         align_v: align.TOP,
         text_style: text_style.WRAP,
         text: '',
       })
-      // speed limit sign in the bottom-left corner, speed beside it: red ring = known limit,
-      // grey ring = estimated from the law (no sign data for this road)
-      this.signCanvas = createWidget(widget.CANVAS, { x: SIGN_X, y: SIGN_Y, w: SIGN, h: SIGN })
-      // the font's metrics leave the number ~2 px up and left of the ring's center
-      this.signText = createWidget(widget.TEXT, {
-        x: SIGN_X + px(2),
-        y: SIGN_Y + px(2),
-        w: SIGN,
-        h: SIGN,
-        color: 0x000000,
-        text_size: px(26),
-        align_h: align.CENTER_H,
-        align_v: align.CENTER_V,
-        text: '',
-      })
-      this.speedText = createWidget(widget.TEXT, {
-        x: SIGN_X + SIGN + px(8),
-        y: SIGN_Y,
-        w: px(80),
-        h: SIGN,
-        color: COLOR.text,
-        text_size: px(26),
-        align_h: align.LEFT,
-        align_v: align.CENTER_V,
-        text: '',
-      })
-      // remaining distance on top, time and arrival under it, in the bottom-right corner
-      this.footText = createWidget(widget.TEXT, {
-        x: px(170),
-        y: px(380),
-        w: px(200),
-        h: px(56),
-        color: COLOR.sub,
-        text_size: px(20),
-        align_h: align.RIGHT,
-        align_v: align.BOTTOM,
-        text_style: text_style.WRAP,
-        text: '',
-      })
 
-      // Bluetooth warning pill, under the top bar (placed by fitTop), hidden when connected
-      this.connPanel = createWidget(widget.FILL_RECT, { x: INSET, y: px(124), w: W - 2 * INSET, h: CONN_H, radius: CONN_H / 2, color: COLOR.panel, alpha: 235 })
+      // Bluetooth warning pill, under the top line, hidden when connected
+      this.connPanel = createWidget(widget.FILL_RECT, { x: INSET, y: CONN_Y, w: W - 2 * INSET, h: CONN_H, radius: px(26), color: COLOR.panel, alpha: 235 })
       this.connText = createWidget(widget.TEXT, {
         x: INSET,
-        y: px(124),
+        y: CONN_Y,
         w: W - 2 * INSET,
         h: CONN_H,
         color: COLOR.warn,
-        text_size: px(20),
+        text_size: CONN_SIZE,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
+        text_style: text_style.WRAP,
         text: '',
       })
       this.connPanel.setProperty(prop.VISIBLE, false)
@@ -407,12 +463,29 @@ Page(
     },
 
     setStatus(main, sub) {
+      this.state.statusArgs = [main, sub]
       this.state.arrowKey = ''
       this.arrowCanvas.clear({ x: 0, y: 0, w: ARROW, h: ARROW })
       this.setText('distText', '', COLOR.text)
-      this.setText('instrText', main, COLOR.text, this.fitTop)
-      this.setText('footText', sub || '', COLOR.sub, this.fitFoot)
+      // no arrow row now: the message may use its room, up to three lines (fitInstr)
+      if (!this.state.instrTall && this.shown) this.shown.instrText = null
+      this.state.instrTall = true
+      this.setText('instrText', main, COLOR.text, this.fitInstr)
+      this.setText('footText', sub || '', COLOR.text)
       this.renderSpeed(0, null)
+    },
+
+    // the trip was ended in the settings: forget the route, here and in the saved file
+    endTrip() {
+      const s = this.state
+      s.route = null
+      s.nav = null
+      s.lastState = null
+      s.lastDrawn = null
+      s.arrived = false
+      s.cellList = []
+      saveRoute(null)
+      drawMap(this.mapCanvas, null, null, { w: W, h: H, theme: s.theme })
     },
 
     setRoute(route, persist) {
@@ -574,7 +647,7 @@ Page(
       let text = 'Mất kết nối điện thoại'
       if (s.lastState && s.cellList.length) {
         const km = bufferAhead(s.cellList, s.lastState.along, (k) => s.cells.has(k)) / 1000
-        text += ` · bản đồ còn ${km < 10 ? km.toFixed(1).replace('.', ',') : Math.round(km)} km`
+        text += `\nbản đồ còn ${km < 10 ? km.toFixed(1).replace('.', ',') : Math.round(km)} km`
       }
       this.connText.setProperty(prop.TEXT, text)
       this.connPanel.setProperty(prop.VISIBLE, true)
@@ -656,6 +729,11 @@ Page(
         { timeout: 30000 },
       )
         .then((res) => {
+          if (res.noDest) {
+            if (s.nav) this.endTrip()
+            this.setStatus('Chưa chọn điểm đến', 'Chọn trong app Zepp › GoNav')
+            return
+          }
           if (res.error) {
             if (!s.nav) this.setStatus(res.error, '')
             return
@@ -675,17 +753,67 @@ Page(
 
     // the side service pings us when a new destination is picked in settings
     onCall(data) {
+      if (data && data.method === 'theme') return this.setThemeMode(data.params && data.params.theme)
       if (data && data.method === 'dest' && this.state.lastPos && !this.state.requesting) {
         this.requestRoute(this.state.lastPos, null, true)
       }
     },
 
+    askTheme() {
+      this.request({ method: 'theme' }, { timeout: 10000 })
+        .then((res) => this.setThemeMode(res && res.theme))
+        .catch(() => {
+          this.themeTimer = setTimeout(() => this.askTheme(), THEME_RETRY_MS)
+        })
+    },
+
+    setThemeMode(mode) {
+      if (mode !== 'light' && mode !== 'dark') mode = 'auto'
+      this.state.themeMode = mode
+      this.checkTheme()
+    },
+
+    // 'auto': day colours while the sun is up at the rider's position (shared/sun.js)
+    checkTheme() {
+      const s = this.state
+      let theme = s.themeMode
+      if (theme === 'auto') {
+        if (!s.lastPos) return
+        s.themeCheckedAt = Date.now()
+        theme = isDaylight(s.lastPos[0], s.lastPos[1], Date.now(), s.theme === 'light') ? 'light' : 'dark'
+      }
+      if (theme !== s.theme) this.applyTheme(theme)
+    },
+
+    applyTheme(theme) {
+      const s = this.state
+      s.theme = theme
+      COLOR = UI_THEMES[theme]
+      for (const p of this.panels) p.setProperty(prop.MORE, { color: COLOR.panel, alpha: COLOR.panelAlpha })
+      this.connPanel.setProperty(prop.MORE, { color: COLOR.panel })
+      this.connText.setProperty(prop.MORE, { color: COLOR.warn })
+      // every text, the arrow and the map again in the new colours
+      this.shown = {}
+      s.arrowKey = ''
+      if (s.nav && s.lastState) {
+        this.render(s.lastState)
+        this.renderMap(true)
+      } else {
+        drawMap(this.mapCanvas, null, null, { w: W, h: H, theme })
+        if (s.statusArgs) this.setStatus(...s.statusArgs)
+      }
+    },
+
     render(st) {
       const step = st.step
+      if (this.state.instrTall) {
+        this.state.instrTall = false
+        if (this.shown) this.shown.instrText = null
+      }
       if (st.arrived) {
         this.drawArrow({ type: 'arrive' }, 'arrive')
         this.setText('distText', '', COLOR.text)
-        this.setText('instrText', 'Đã đến nơi', COLOR.text, this.fitTop)
+        this.setText('instrText', 'Đã đến nơi', COLOR.text, this.fitInstr)
       } else if (st.offRoute) {
         // point back to the route; works without the phone while a reroute is pending or impossible
         const r = st.rejoin
@@ -696,21 +824,19 @@ Page(
         let text = this.state.requesting ? 'Lệch tuyến · đang tính lại…' : 'Lệch tuyến · quay lại tuyến'
         // no travel direction yet (standing still): the arrow is north-up, say so
         if (r && r.relative === null) text = `Quay lại tuyến: hướng ${compassName(r.bearing)}`
-        this.setText('instrText', text, COLOR.warn, this.fitTop)
+        this.setText('instrText', text, COLOR.warn, this.fitInstr)
       } else {
         this.drawArrow(step, `${st.stepIndex}`)
-        this.setText('distText', formatDistance(st.toNext), COLOR.text)
-        this.setText('instrText', instruction(step), COLOR.text, this.fitTop)
+        this.setText('distText', formatDistance(st.toNext), COLOR.dist)
+        // the street to take, like Google; the full sentence when the step has no name
+        this.setText('instrText', (step && step.name) || instruction(step), COLOR.text, this.fitInstr)
       }
       const eta = new Date(Date.now() + st.remainingTime * 1000)
       // a long trip is fetched in chunks: past this chunk the rest is only a straight-line
       // guess, often well short on winding roads, so mark it as approximate
       const approx = this.state.route.partial ? '~' : ''
-      const foot =
-        `${approx}${formatDistance(st.remaining)}` +
-        (this.state.route.by === 'google' ? ' · Google' : '') +
-        `\n${approx}${formatDuration(st.remainingTime)} · ${approx}${formatClock(eta)}`
-      this.setText('footText', foot, COLOR.sub, this.fitFoot)
+      const foot = `${approx}${formatDuration(st.remainingTime)} · ${approx}${formatDistance(st.remaining)} · ${approx}${formatClock(eta)}`
+      this.setText('footText', foot, COLOR.text)
       this.aimMap(st)
       this.renderMap()
     },
@@ -739,41 +865,29 @@ Page(
     lostFix() {
       this.state.lastFixAt = 0
       this.speedometer.reset()
-      this.setText('speedText', '', COLOR.text, this.fitSpeed)
+      this.renderSpeedDisc(null, false)
     },
 
-    // bottom-left panel: around the sign, and the speed when there is one
-    fitSpeed(speed) {
-      const right = speed ? SIGN_X + SIGN + px(8) + textWidth(speed, px(26)) : SIGN_X + SIGN
-      this.speedPanel.setProperty(prop.MORE, {
-        x: INSET,
-        y: BOTTOM_PANEL_Y,
-        w: right + PANEL_PAD - INSET,
-        h: H - BOTTOM_PANEL_Y - INSET,
-      })
-    },
-
-    // bottom-right panel: as wide as the longer of the two foot lines (right-aligned at 370)
-    fitFoot(foot) {
-      let w = 0
-      for (const t of foot.split('\n')) w = Math.max(w, textWidth(t, px(20)))
-      const left = px(370) - w - PANEL_PAD - px(4)
-      this.footPanel.setProperty(prop.VISIBLE, !!foot)
-      this.footPanel.setProperty(prop.MORE, {
-        x: left,
-        y: BOTTOM_PANEL_Y,
-        w: W - INSET - left,
-        h: H - BOTTOM_PANEL_Y - INSET,
-      })
-    },
-
-    // top panel ends just under the instruction: one line or two
-    fitTop(instr) {
-      const bottom = Math.max(INSTR_Y + (instr ? measure(instr, INSTR_SIZE, px(282)) : 0), px(5) + ARROW)
-      this.topPanel.setProperty(prop.MORE, { x: INSET, y: INSET, w: W - 2 * INSET, h: bottom + PANEL_PAD - INSET })
-      const y = bottom + PANEL_PAD + px(6)
-      this.connPanel.setProperty(prop.MORE, { x: INSET, y, w: W - 2 * INSET, h: CONN_H })
-      this.connText.setProperty(prop.MORE, { x: INSET, y, w: W - 2 * INSET, h: CONN_H })
+    // The instruction line: one line at INSTR_SIZE if it fits, else one line smaller, else
+    // two small lines reaching into the bottom padding. A status message (instrTall) also
+    // has the empty arrow row.
+    fitInstr(text) {
+      let size = INSTR_SIZE
+      let y = INSTR_Y
+      let h = INSTR_H
+      if (this.state.instrTall) {
+        y = TURN_Y
+        h = H - BOTTOM_PAD - TURN_Y
+      } else if (textWidth(text, INSTR_SIZE) > INSTR_W) {
+        if (textWidth(text, INSTR_SMALL) <= INSTR_W) size = INSTR_SMALL
+        else {
+          size = INSTR_TWO_LINES
+          // up towards the distance row, keeping BOTTOM_PAD under the second line
+          y = INSTR_Y - px(8)
+          h = H - BOTTOM_PAD - y
+        }
+      }
+      this.instrText.setProperty(prop.MORE, { x: CORNER_PAD, y, w: INSTR_W, h, text_size: size })
     },
 
     renderSpeed(speed, limit) {
@@ -788,9 +902,19 @@ Page(
         }
         this.signText.setProperty(prop.TEXT, limit ? String(limit.limit) : '')
       }
-      const over = limit && speed > limit.limit
-      const speedText = speed >= 3 ? String(Math.round(speed)) : ''
-      this.setText('speedText', speedText, over ? COLOR.over : COLOR.text, this.fitSpeed)
+      this.renderSpeedDisc(this.state.lastFixAt ? Math.round(speed) : null, !!limit && speed > limit.limit)
+    },
+
+    // speed = null: no GPS, hide the disc instead of showing a stale number
+    renderSpeedDisc(speed, over) {
+      const key = speed === null ? '' : over ? 'o' : 's'
+      if (key !== this.state.discKey) {
+        this.state.discKey = key
+        this.speedDisc.setProperty(prop.VISIBLE, !!key)
+        if (key) this.speedDisc.setProperty(prop.MORE, { color: over ? COLOR.red : COLOR.speed })
+        this.kmhText.setProperty(prop.TEXT, key ? 'km/h' : '')
+      }
+      this.setText('speedText', speed === null ? '' : String(speed), 0xffffff)
     },
 
     drawPointerArrow(deg) {
@@ -886,10 +1010,12 @@ Page(
         layers: this.visibleCells(s.lastState.pos),
         // cell meters -> route meters
         frame: s.frame,
+        theme: s.theme,
       })
     },
 
     onDestroy() {
+      if (this.themeTimer) clearTimeout(this.themeTimer)
       if (this.geo) {
         this.geo.offChange(this.onGeo)
         this.geo.stop()

@@ -13,8 +13,7 @@ const DIR = {
 
 export function instruction(step) {
   if (!step) return ''
-  const { type, modifier, exit, name, text: given } = step
-  if (given && type !== 'arrive' && type !== 'waypoint') return given
+  const { type, modifier, exit, name } = step
   const dir = DIR[modifier] || 'Đi tiếp'
   let text
   switch (type) {
