@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xem bản đồ đồng hồ</title>
+<!--
+  The watch's own map drawing (page/map.js, street names from page/labels.js) on the local
+  tiles (data/tiles, scripts/build-tiles.mjs), through a stand-in for the Zepp canvas.
+  From the project root: python3 -m http.server 8765, then open
+  http://localhost:8765/scripts/map-preview.html
+-->
+<style>
+  :root { --bg: #f4f5f7; --fg: #202124; --sub: #5f6368; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #121417; --fg: #e8eaed; --sub: #9aa0a6; } }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+  .bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 12px; }
+  canvas { width: 390px; height: 450px; border-radius: 36px; display: block; max-width: 100%; }
+  #info { color: var(--sub); margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <select id="place"></select>
+  <label>Nấc zoom <select id="step"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+  <label>Hướng đi <input type="range" id="rot" min="0" max="355" step="5" value="0"> <span id="rotv">0°</span></label>
+  <label><input type="checkbox" id="light"> Nền sáng</label>
+</div>
+<canvas id="c" width="390" height="450"></canvas>
+<div id="info"></div>
+<script type="module">
+import { drawMap } from '../page/map.js'
+import { createLabeler } from '../page/labels.js'
+import { CELL_M, buildCell, projector, tilesForCell } from '../shared/cells.js'
+
+const W = 390, H = 450, RIDER_Y = 280
+const MPP = [1, 2, 3, 4]
+const PLACES = {
+  'Đà Lạt, Hồ Xuân Hương': [11.9415, 108.4383],
+  'Đà Lạt, chợ': [11.9433, 108.4365],
+  'TP.HCM, Bến Thành': [10.7725, 106.698],
+  'TP.HCM, Phạm Văn Đồng': [10.8259, 106.7134],
+  'Đèo Bảo Lộc': [11.46, 107.72],
+  'Nha Trang': [12.2388, 109.1967],
+}
+const sel = document.getElementById('place')
+for (const k of Object.keys(PLACES)) sel.add(new Option(k, k))
+
+// the Zepp canvas calls map.js and labels.js use, on a 2D context
+function zeppCanvas(ctx) {
+  const hex = (c) => '#' + c.toString(16).padStart(6, '0')
+  let paint = { color: 0, width: 1 }
+  return {
+    calls: 0,
+    drawRect({ x1, y1, x2, y2, color }) { this.calls++; ctx.fillStyle = hex(color); ctx.fillRect(x1, y1, x2 - x1, y2 - y1) },
+    setPaint({ color, line_width }) { paint = { color, width: line_width } },
+    drawLine({ x1, y1, x2, y2 }) { this.calls++; ctx.strokeStyle = hex(paint.color); ctx.lineWidth = paint.width; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke() },
+    drawPoly({ color, data_array }) { this.calls++; ctx.fillStyle = hex(color); ctx.beginPath(); data_array.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y))); ctx.closePath(); ctx.fill() },
+    drawCircle({ center_x, center_y, radius, color }) { this.calls++; ctx.fillStyle = hex(color); ctx.beginPath(); ctx.arc(center_x, center_y, radius, 0, Math.PI * 2); ctx.fill() },
+  }
+}
+
+const tileCache = new Map()
+const tile = (k) => tileCache.get(k) || tileCache.set(k, fetch(`../data/tiles/14/${k}.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null)).get(k)
+
+let labeler = createLabeler()
+let lastPlace = null
+async function render() {
+  const name = sel.value, pos = PLACES[name]
+  if (name !== lastPlace) { labeler = createLabeler(); lastPlace = name }
+  const step = +document.getElementById('step').value
+  const rotation = +document.getElementById('rot').value
+  document.getElementById('rotv').textContent = rotation + '°'
+  const mpp = MPP[step - 1]
+  // the cells around, in the place's own frame (like free ride)
+  const origin = pos
+  const reach = Math.hypot(W, H) * mpp
+  const n = Math.ceil(reach / CELL_M)
+  const layers = []
+  for (let cx = -n; cx < n; cx++) for (let cy = -n; cy < n; cy++) {
+    const key = `${cx}/${cy}`
+    const tiles = await Promise.all(tilesForCell(origin, key, 14).map(tile))
+    const cell = buildCell(origin, key, tiles)
+    cell.n = cell.n.map(([text, s, p]) => ({ text, step: s, p }))
+    cell.r = Object.keys(cell.r).map((c) => ({ c, p: cell.r[c] }))
+    cell.l = Object.keys(cell.l).map((w) => ({ w: Number(w), p: cell.l[w] }))
+    layers.push({ ox: cx * CELL_M, oy: cy * CELL_M, data: cell })
+  }
+  const ctx = document.getElementById('c').getContext('2d')
+  const canvas = zeppCanvas(ctx)
+  const t0 = performance.now()
+  drawMap(canvas, null, { pos, heading: rotation }, {
+    w: W, h: H, cx: W / 2, cy: RIDER_Y, metersPerPx: mpp, rotation, layers,
+    frame: { sx: 1, dx: 0, dy: 0 }, free: [0, 0], theme: document.getElementById('light').checked ? 'light' : 'dark',
+    labeler,
+    labels: { step, avoid: [[0, 0, W, 44], [0, 120, 90, 290], [W / 2 - 30, RIDER_Y - 34, W / 2 + 30, RIDER_Y + 26]], prefer: null, now: performance.now() },
+  })
+  const ms = performance.now() - t0
+  const names = layers.reduce((s, l) => s + l.data.n.length, 0)
+  document.getElementById('info').textContent = `${name} · ${mpp} m/px · ${canvas.calls} lệnh vẽ · ${names} đoạn tên đường quanh đây · ${ms.toFixed(0)} ms (trên máy tính)`
+}
+for (const id of ['place', 'step', 'rot', 'light']) document.getElementById(id).addEventListener('input', render)
+render()
+</script>
+</body>
+</html>

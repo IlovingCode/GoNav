@@ -5,7 +5,6 @@ import { limitRuns } from '../shared/speedlimit.js'
 // Valhalla (FOSSGIS public server, no key). Its motor_scooter profile keeps
 // motorbikes off cao tốc; the public OSRM server can't exclude motorways at all.
 const VALHALLA = 'https://valhalla1.openstreetmap.de/route'
-const NOMINATIM = 'https://nominatim.openstreetmap.org/search'
 const USER_AGENT = 'GoNav/0.1 (personal Zepp OS mini app)'
 const MAX_POINTS = 3000
 
@@ -335,39 +334,4 @@ export async function fetchSpeedLimits(fetch, points) {
     start = end
   }
   return runs
-}
-
-// Nominatim finds Vietnamese place names far better than Photon (Photon matched
-// "Đồng Văn" to streets named "Phạm Văn Đồng"). Policy: identify the app, <= 1 req/s.
-// The Zepp app on iPhone may encode the URL again, so "vũng tàu" reaches Nominatim as
-// "v%C5%A9ng%20t%C3%A0u" literally and finds nothing. When the plain query finds
-// nothing, ask again without tones and with commas for spaces: nothing left to encode.
-export function plainQuery(query) {
-  return query
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[đĐ]/g, (c) => (c === 'đ' ? 'd' : 'D'))
-    .replace(/[^A-Za-z0-9.-]+/g, ',')
-    .replace(/^,+|,+$/g, '')
-}
-
-export async function searchPlaces(fetch, query) {
-  const ask = async (q) => {
-    const url = `${NOMINATIM}?q=${q}&format=jsonv2&limit=8&countrycodes=vn&accept-language=vi`
-    const data = parseBody(await fetch({ url, method: 'GET', headers: { 'User-Agent': USER_AGENT } }))
-    return Array.isArray(data) ? data : []
-  }
-  let data = await ask(encodeURIComponent(query))
-  const plain = plainQuery(query)
-  if (!data.length && plain && plain !== encodeURIComponent(query)) data = await ask(plain)
-  return data.map((r) => {
-    const parts = (r.display_name || '').split(', ').filter((p) => p !== 'Việt Nam' && !/^\d{5,6}$/.test(p))
-    const name = r.name || parts[0] || query
-    return {
-      name,
-      detail: parts.filter((p) => p !== name).join(', '),
-      lat: parseFloat(r.lat),
-      lon: parseFloat(r.lon),
-    }
-  })
 }

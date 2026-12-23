@@ -21,6 +21,7 @@ export const MAP_THEMES = {
       rejoin: 0xfcad70,
       water: 0x17263c,
       waterLine: 0x1f3a5c,
+      label: 0xd5d9de,
     },
     roads: {
       k: [0x544a3b, 2],
@@ -43,6 +44,7 @@ export const MAP_THEMES = {
       rejoin: 0xe8710a,
       water: 0x9fcbf5,
       waterLine: 0x7fb6ec,
+      label: 0x3c4043,
     },
     roads: {
       k: [0xcbb994, 2],
@@ -204,16 +206,20 @@ export function drawMap(canvas, nav, state, view) {
   // route points out to the farthest screen corner from the rider, ahead and behind
   const reach = Math.hypot(Math.max(ox, w - ox), Math.max(oy, h - oy)) * metersPerPx
 
-  // route points are pre-projected to flat meters (nav.projected), so drawing is arithmetic only
-  const pr = nav.projected
-  const { xs, ys, cum } = pr
+  // route points are pre-projected to flat meters (nav.projected), so drawing is arithmetic only.
+  // nav = null: free ride, no route; view.free is the rider in the cells' own meters.
+  const pr = nav ? nav.projected : null
+  const { xs, ys, cum } = pr || {}
   const along = state.along
-  const i = state.snapped.index
+  const i = nav ? state.snapped.index : 0
   // on route the rider is drawn on the road (like Google), so the route can split
   // into done/ahead exactly under the marker; off route, at the GPS position
   let px
   let py
-  if (state.offRoute) {
+  if (!nav) {
+    px = view.free[0]
+    py = view.free[1]
+  } else if (state.offRoute) {
     const p = projectPoint(pr, state.pos)
     px = p[0]
     py = p[1]
@@ -336,65 +342,73 @@ export function drawMap(canvas, nav, state, view) {
     }
   }
 
-  // walk back/forward from the snapped point only as far as we can see
-  let first = i
-  while (first > 0 && along - cum[first] < reach) first--
-  let last = i + 1
-  while (last < xs.length - 1 && cum[last] - along < reach) last++
+  if (nav) {
+    // walk back/forward from the snapped point only as far as we can see
+    let first = i
+    while (first > 0 && along - cum[first] < reach) first--
+    let last = i + 1
+    while (last < xs.length - 1 && cum[last] - along < reach) last++
 
-  // screen polyline of the visible stretch; on route the rider's point is inserted
-  // so the route turns from done to ahead exactly under the marker
-  const pts = []
-  let split = -1
-  let prev = null
-  for (let k = first; k <= last; k++) {
-    const cur = toScreen(xs[k], ys[k])
-    // keep the vertex where "done" turns into "ahead", and the ends
-    const keep = k === first || k === i || k === last
-    if (!keep && Math.abs(cur[0] - prev[0]) + Math.abs(cur[1] - prev[1]) < MIN_STEP_PX) continue
-    pts.push(cur)
-    prev = cur
-    if (k === i) {
-      if (!state.offRoute) pts.push([ox, oy])
-      split = pts.length - 1
+    // screen polyline of the visible stretch; on route the rider's point is inserted
+    // so the route turns from done to ahead exactly under the marker
+    const pts = []
+    let split = -1
+    let prev = null
+    for (let k = first; k <= last; k++) {
+      const cur = toScreen(xs[k], ys[k])
+      // keep the vertex where "done" turns into "ahead", and the ends
+      const keep = k === first || k === i || k === last
+      if (!keep && Math.abs(cur[0] - prev[0]) + Math.abs(cur[1] - prev[1]) < MIN_STEP_PX) continue
+      pts.push(cur)
+      prev = cur
+      if (k === i) {
+        if (!state.offRoute) pts.push([ox, oy])
+        split = pts.length - 1
+      }
+    }
+
+    // round every bend into a short curve, then draw; a dot as wide as the line
+    // where the direction still changes sharply fills the gap butt ends leave
+    const path = smoothBends(pts, split)
+    const cap = ROUTE_W / 2
+    // curves are drawn as one band each, straight pieces as lines
+    const bendTo = {}
+    for (const [from, to] of path.bends) bendTo[from] = to
+    for (let k = 1; k < path.length; k++) {
+      const color = k <= path.split ? C.done : C.ahead
+      const to = bendTo[k - 1]
+      if (to !== undefined) {
+        if (!outside(path[k - 1], path[to])) canvas.drawPoly({ color, data_array: bandPoly(path, k - 1, to, ROUTE_W) })
+        k = to
+        continue
+      }
+      const a = path[k - 1]
+      const b = path[k]
+      if (outside(a, b)) continue
+      // a filled quad rather than drawLine: drawLine rasterizes ~1 px thinner than
+      // drawPoly, which showed as a step wherever a line met a curve band
+      canvas.drawPoly({ color, data_array: bandPoly(path, k - 1, k, ROUTE_W) })
+    }
+    // round both ends of the visible route
+    if (path.length > 1) {
+      const s0 = path[0]
+      const e0 = path[path.length - 1]
+      canvas.drawCircle({ center_x: s0[0], center_y: s0[1], radius: cap, color: path.split > 0 ? C.done : C.ahead })
+      canvas.drawCircle({ center_x: e0[0], center_y: e0[1], radius: cap, color: C.ahead })
+    }
+
+    // off route: a line from the rider back to where to rejoin
+    if (state.offRoute && state.rejoin) {
+      const r = project(state.rejoin.point)
+      line(ox, oy, r[0], r[1], C.rejoin, REJOIN_W)
+      canvas.drawCircle({ center_x: r[0], center_y: r[1], radius: 8, color: C.rejoin })
     }
   }
 
-  // round every bend into a short curve, then draw; a dot as wide as the line
-  // where the direction still changes sharply fills the gap butt ends leave
-  const path = smoothBends(pts, split)
-  const cap = ROUTE_W / 2
-  // curves are drawn as one band each, straight pieces as lines
-  const bendTo = {}
-  for (const [from, to] of path.bends) bendTo[from] = to
-  for (let k = 1; k < path.length; k++) {
-    const color = k <= path.split ? C.done : C.ahead
-    const to = bendTo[k - 1]
-    if (to !== undefined) {
-      if (!outside(path[k - 1], path[to])) canvas.drawPoly({ color, data_array: bandPoly(path, k - 1, to, ROUTE_W) })
-      k = to
-      continue
-    }
-    const a = path[k - 1]
-    const b = path[k]
-    if (outside(a, b)) continue
-    // a filled quad rather than drawLine: drawLine rasterizes ~1 px thinner than
-    // drawPoly, which showed as a step wherever a line met a curve band
-    canvas.drawPoly({ color, data_array: bandPoly(path, k - 1, k, ROUTE_W) })
-  }
-  // round both ends of the visible route
-  if (path.length > 1) {
-    const s0 = path[0]
-    const e0 = path[path.length - 1]
-    canvas.drawCircle({ center_x: s0[0], center_y: s0[1], radius: cap, color: path.split > 0 ? C.done : C.ahead })
-    canvas.drawCircle({ center_x: e0[0], center_y: e0[1], radius: cap, color: C.ahead })
-  }
-
-  // off route: a line from the rider back to where to rejoin
-  if (state.offRoute && state.rejoin) {
-    const r = project(state.rejoin.point)
-    line(ox, oy, r[0], r[1], C.rejoin, REJOIN_W)
-    canvas.drawCircle({ center_x: r[0], center_y: r[1], radius: 8, color: C.rejoin })
+  // names of the roads the route crosses next (page/labels.js), over the route, under
+  // the rider
+  if (view.labeler && view.labels) {
+    view.labeler.draw(canvas, { ...view.labels, toScreen, rot, mpp: metersPerPx, w, h, color: C.label })
   }
 
   // rider marker: triangle pointing along the heading, relative to the turned map

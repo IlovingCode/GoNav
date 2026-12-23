@@ -10,12 +10,19 @@ iPhone (app Zepp)                                Đồng hồ Bip 6
 ┌──────────────────────────────┐   Bluetooth    ┌──────────────────────────────┐
 │ setting/  chọn điểm đến      │                │ page/  GPS của đồng hồ        │
 │ app-side/ tìm địa điểm        │ ◄── vị trí ─── │        bám tuyến, rung khi rẽ │
-│           (Nominatim)         │                │        vẽ mũi tên + bản đồ    │
+│           (dữ liệu tự build)  │                │        vẽ mũi tên + bản đồ    │
 │           tính đường xe máy   │ ── lộ trình ─► │        bằng vector (nét)      │
 │           (Valhalla)          │                │        lưu lộ trình offline   │
 └──────────────────────────────┘                └──────────────────────────────┘
 ```
 
+- **Tìm địa điểm:** tự làm, không qua server tìm kiếm nào. [scripts/build-search.mjs](scripts/build-search.mjs) dựng sẵn
+  dữ liệu cả nước từ OpenStreetMap (tỉnh, phường xã, thôn, điểm tham quan, tên đường, số nhà) và Overture Maps
+  (~1,2 triệu quán, khách sạn, cây xăng…), chia ô, đưa lên nhánh `gh-pages` cạnh tile bản đồ. Điện thoại tải danh
+  sách cả nước + các ô quanh vị trí (lần đầu ~0,6–0,8 MB) rồi tự tìm ([shared/search.js](shared/search.js)):
+  không dấu ("da lat", "dalat"), theo loại ("cây xăng"), quanh thành phố gõ kèm ("homestay Đà Lạt").
+  Số nhà: đúng căn nếu OSM có số đó, đoán giữa hai số gần nhất cùng dãy, không thì đưa tới đường
+  (dữ liệu số nhà ở Việt Nam còn rất ít).
 - **Tính đường:** Valhalla, chế độ `motor_scooter`, **né cao tốc**. Có thể tắt trong cài đặt.
   Server công cộng giới hạn 200 km mỗi lần, nên tuyến dài được tính cuốn chiếu từng chặng khoảng 140 km.
   Còn khoảng 15 km tới cuối chặng thì đồng hồ tự xin chặng tiếp theo.
@@ -61,6 +68,8 @@ iPhone (app Zepp)                                Đồng hồ Bip 6
      Tuyến sẽ khớp với tuyến bạn đã chọn, nhưng không trùng từng mét với Google, vì Google không cho lấy hình dạng tuyến miễn phí.
      Điểm xuất phát trong link được bỏ qua, vì app luôn tính từ vị trí hiện tại.
 2. Chờ đồng hồ bắt GPS (ra chỗ thoáng). Lộ trình sẽ được tải về.
+   Bấm **Đi tự do** (dưới điểm đến) để chỉ xem bản đồ quanh vị trí: xoay theo hướng đi, zoom theo tốc độ, không chỉ đường.
+   Chọn điểm đến lúc đang đi tự do thì đồng hồ chuyển sang dẫn đường; **Kết thúc chuyến đi** bỏ cả hai.
 3. Nên mở app Zepp trên iPhone trước khi đi để side service chạy.
 
 ## Biển giới hạn tốc độ
@@ -88,6 +97,7 @@ trong khoảng 3–5 km/h (giới hạn 40–50: vượt 3; 60–70: vượt 4; 
 | [page/](page/) | màn hình đồng hồ, vẽ mũi tên ([arrow.js](page/arrow.js)) và bản đồ ([map.js](page/map.js)) |
 | [shared/](shared/) | logic dùng chung: hình học, dẫn đường, định dạng chữ |
 | [app-side/](app-side/) | side service chạy trong app Zepp: tìm địa điểm, tính đường |
+| [scripts/](scripts/) | dựng tile bản đồ ([build-tiles.mjs](scripts/build-tiles.mjs)), dữ liệu tìm kiếm ([build-search.mjs](scripts/build-search.mjs)), đưa lên GitHub ([publish-tiles.sh](scripts/publish-tiles.sh)) |
 | [setting/](setting/) | trang cài đặt trong app Zepp |
 
 ## Đã kiểm tra
@@ -99,4 +109,10 @@ trong khoảng 3–5 km/h (giới hạn 40–50: vượt 3; 60–70: vượt 4; 
 ## Lưu ý
 
 - Màn hình đồng hồ được giữ sáng suốt khi dẫn đường. Nếu màn hình tắt thì app không chạy, nên không rung báo rẽ được. Pin sẽ tụt nhanh hơn bình thường.
-- Nominatim, Valhalla (FOSSGIS) và OSRM là server công cộng miễn phí, chỉ nên dùng cá nhân với lượng truy vấn nhỏ.
+- Valhalla (FOSSGIS) và OSRM là server công cộng miễn phí, chỉ nên dùng cá nhân với lượng truy vấn nhỏ.
+- Dữ liệu: © OpenStreetMap contributors (ODbL); Overture Maps Foundation (địa điểm, CDLA Permissive 2.0 và ODbL tuỳ nguồn).
+- Chữ tên đường trên bản đồ: hình chữ lấy từ font Be Vietnam Pro SemiBold (SIL Open Font License 1.1,
+  [scripts/fonts/](scripts/fonts/)) bằng `python3 scripts/build-glyphs.py <font.ttf>` → [page/glyphs.js](page/glyphs.js).
+  Đổi font: chạy lại script với file .ttf khác.
+  Cập nhật dữ liệu tìm kiếm: `brew install duckdb`, rồi `node --max-old-space-size=6144 scripts/build-search.mjs`
+  (bản Overture mới nhất, khoảng 5 phút) và `scripts/publish-tiles.sh`.

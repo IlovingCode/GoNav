@@ -18,7 +18,7 @@ import {
 import { readFileSync, writeFileSync } from '@zos/fs'
 import { px } from '@zos/utils'
 import { createNavigator } from '../shared/nav.js'
-import { distance, projectPoint } from '../shared/geo.js'
+import { distance, bearing, projectPoint } from '../shared/geo.js'
 import { tilesWanted, bufferAhead } from '../shared/tiles.js'
 import { CELL_M, cellsAlong, projector } from '../shared/cells.js'
 import { connectStatus } from '@zos/ble'
@@ -34,6 +34,7 @@ const SCENES = {
 import { instruction, formatDistance, formatDuration, formatClock, compassName } from '../shared/text.js'
 import { drawManeuver, drawPointer } from './arrow.js'
 import { drawMap, routeBearing } from './map.js'
+import { createLabeler, measure as measurePath } from './labels.js'
 import { isDaylight } from '../shared/sun.js'
 import { FAKE_DRIVE } from './dev.js'
 
@@ -42,9 +43,20 @@ const REROUTE_EVERY_MS = 20000
 // no route yet (no destination, phone away): ask again this often, not on every fix
 const RETRY_EVERY_MS = 15000
 // map cells (water + roads, built on the phone, shared/cells.js): how often to top up
-// the buffer ahead, how many to ask for at once
+// the buffer ahead. There is no count per ask: the phone fills each reply up to its byte
+// limit in the order asked. Only the list of keys sent is kept to about this many
+// characters (a long trip has thousands of cells ahead, most far past the buffer).
 const CELL_ASK_EVERY_MS = 3000
-const CELL_BATCH = 24
+// street names (page/labels.js): crossings are known this far ahead, asked again when
+// less than CROSSINGS_REFILL_M of them is left
+const CROSSINGS_AHEAD_M = 4000
+const CROSSINGS_REFILL_M = 1500
+// free ride: ask again for the crossings of the road being ridden after moving this far
+// or turning this much, at most every FREE_CROSSINGS_MS
+const FREE_CROSSINGS_M = 150
+const FREE_CROSSINGS_DEG = 45
+const FREE_CROSSINGS_MS = 3000
+const CELL_ASK_CHARS = 2000
 // the map buffer: cells ahead are fetched in route order until they take this much
 // memory on the watch (coordinates as 16-bit integers, see compactCell). Mountain roads
 // are light (the buffer runs far past 50 km), a city centre is dense streets (shorter
@@ -56,6 +68,11 @@ const CELL_SCREEN_MARGIN_M = 50
 // cells use one frame for a whole trip (reroutes start elsewhere every time); a new
 // frame only when a route starts this far from it
 const FRAME_KEEP_M = 100000
+// free ride (no destination): the map is the cells within FREE_RADIUS_M of the rider,
+// nearest first; cells past FREE_DROP_M are let go. 1.5 km covers the screen at the
+// widest zoom (4 m/px) with room for the next few minutes.
+const FREE_RADIUS_M = 1500
+const FREE_DROP_M = 2500
 // standing off route (parking, café, a start away from any road): the new route would
 // start at the same road again, so only reroute after moving this far from the last ask
 const REROUTE_MOVED_M = 50
@@ -85,6 +102,8 @@ const ZOOM_STEPS = [
   [Infinity, 4],
 ]
 const ZOOM_UP_MARGIN_KMH = 10
+// meters per px of each zoom step, for the street names (page/labels.js)
+const ZOOM_STEP_MPP = ZOOM_STEPS.map((z) => z[1])
 const ZOOM_DONE = 0.03
 // skip a map redraw while the rider moved less than this on screen and the map and
 // marker turned less than this
@@ -166,6 +185,11 @@ function compactCell(raw) {
     a: pack(raw.a),
     l: Object.keys(raw.l).map((w) => ({ w: Number(w), p: pack(raw.l[w]) })),
     r: Object.keys(raw.r).map((c) => ({ c, p: pack(raw.r[c]) })),
+    // street-name lines: { text, step, p: x, y, x, y.. from the corner }
+    n: (raw.n || []).map(([text, step, pts]) => {
+      bytes += text.length * 2
+      return { text, step, p: pack(pts) }
+    }),
   }
   cell.bytes = bytes
   return cell
@@ -243,6 +267,15 @@ Page(
       // memory taken by the cells held, against MAP_BUFFER_KB
       mapBytes: 0,
       cellAskedAt: 0,
+      // named roads crossing the route ahead (shared/crossings.js), in route meters, by
+      // along; how far along they are complete; an ask in flight
+      crossings: [],
+      crossingsTo: 0,
+      crossingsAsking: false,
+      // free ride: crossings of the road being ridden (cells' frame meters), and where
+      // and when they were asked for
+      freeCrossings: [],
+      freeAsked: null,
       connected: true,
       askedFrom: null,
       // 'auto' | 'light' | 'dark' from the settings, and the theme shown
@@ -251,6 +284,8 @@ Page(
       themeCheckedAt: 0,
       // last setStatus() message, to redraw it in a new theme
       statusArgs: null,
+      // free ride: no destination, the map around the rider (startFree)
+      free: false,
       lastExtend: 0,
       arrowKey: '',
       signKey: '',
@@ -275,6 +310,7 @@ Page(
       setStatusBarVisible(false)
 
       this.buildUI()
+      this.labeler = createLabeler()
       this.vibrator = new Vibrator()
       this.speedometer = createSpeedometer()
       this.overspeed = createOverspeedMonitor()
@@ -488,15 +524,154 @@ Page(
       drawMap(this.mapCanvas, null, null, { w: W, h: H, theme: s.theme })
     },
 
+    // Free ride, picked in the settings: the map around the rider, no turn block. A
+    // destination picked (or the trip ended) in the settings ends it (the phone's 'dest'
+    // push, or the next time the app opens).
+    startFree() {
+      const s = this.state
+      s.free = true
+      s.freeCrossings = []
+      s.freeAsked = null
+      s.statusArgs = null
+      s.arrowKey = 'free'
+      this.arrowCanvas.clear({ x: 0, y: 0, w: ARROW, h: ARROW })
+      this.setText('distText', '', COLOR.text)
+      this.setText('instrText', '', COLOR.text)
+      this.panels[1].setProperty(prop.VISIBLE, false)
+      this.renderFreeText()
+      if (s.lastPos) this.handleFree(s.lastPos)
+    },
+
+    stopFree() {
+      const s = this.state
+      s.free = false
+      s.freeCrossings = []
+      s.arrowKey = ''
+      s.lastState = null
+      s.lastDrawn = null
+      this.panels[1].setProperty(prop.VISIBLE, true)
+      drawMap(this.mapCanvas, null, null, { w: W, h: H, theme: s.theme })
+    },
+
+    // Free ride: the named roads crossing the road being ridden, ahead (the phone finds
+    // that road from the position and heading)
+    feedFreeCrossings(pos, heading) {
+      const s = this.state
+      if (heading === null || s.crossingsAsking || !s.connected) return
+      const a = s.freeAsked
+      const now = Date.now()
+      if (a && (now - a.at < FREE_CROSSINGS_MS || (distance(a.pos, pos) < FREE_CROSSINGS_M && Math.abs(angleDiff(a.heading, heading)) < FREE_CROSSINGS_DEG))) return
+      s.freeAsked = { pos, heading, at: now }
+      s.crossingsAsking = true
+      const frame = s.cellFrame
+      this.request({ method: 'crossings', params: { pos, heading } }, { timeout: 30000 })
+        .then((res) => {
+          if (!s.free || s.cellFrame !== frame || !res) return
+          const { toXY } = projector(frame)
+          s.freeCrossings = (res.crossings || []).map((c) => ({
+            along: 0,
+            text: c.text,
+            step: c.step,
+            at: toXY(c.at),
+            path: measurePath(c.road.map(toXY)),
+            busy: c.busy,
+          }))
+        })
+        .catch(() => {})
+        .finally(() => {
+          s.crossingsAsking = false
+        })
+    },
+
+    renderFreeText() {
+      this.setText('footText', `Đi tự do · ${formatClock(new Date())}`, COLOR.text)
+    },
+
+    handleFree(pos) {
+      const s = this.state
+      const now = Date.now()
+      const speed = this.speedometer.update(pos, now)
+      s.speed = speed
+      // heading from the last point at least a few meters back (GPS jitter when slow)
+      const prev = s.lastState && s.lastState.anchor
+      const moved = !prev || distance(prev, pos) > 4
+      const heading = prev && moved ? bearing(prev, pos) : s.lastState ? s.lastState.heading : null
+      const st = { pos, heading, anchor: moved ? pos : prev, offRoute: true, along: 0 }
+      s.lastState = st
+      // the cells' frame starts at the rider; the map draws straight in its meters
+      if (!s.cellFrame || distance(pos, s.cellFrame) > FRAME_KEEP_M) {
+        s.cellFrame = pos
+        s.cells.clear()
+        s.mapBytes = 0
+      }
+      s.frame = { sx: 1, dx: 0, dy: 0 }
+      this.feedFreeCells(pos)
+      this.feedFreeCrossings(pos, heading)
+      this.renderSpeed(speed, null)
+      this.renderFreeText()
+      if (!s.connected) this.renderConnection()
+      this.aimMap(st)
+      this.renderMap()
+    },
+
     setRoute(route, persist) {
+      if (this.state.free) {
+        this.state.free = false
+        this.state.arrowKey = ''
+        this.panels[1].setProperty(prop.VISIBLE, true)
+      }
       this.state.route = route
       this.state.nav = createNavigator(route)
       // the old state indexes the old route's points
       this.state.lastState = null
       this.state.arrived = false
       this.state.arrowKey = ''
+      this.state.crossings = []
+      this.state.crossingsTo = 0
       this.setCellFrame()
       if (persist) saveRoute(route)
+    },
+
+    // Keep the crossings known CROSSINGS_AHEAD_M past the rider: ask the phone for the
+    // next stretch of route (sending its points) when what is known runs short
+    feedCrossings(along) {
+      const s = this.state
+      const nav = s.nav
+      if (s.crossingsAsking || !s.connected || s.crossingsTo - along > CROSSINGS_REFILL_M) return
+      const from = Math.max(along, s.crossingsTo)
+      const to = from + CROSSINGS_AHEAD_M
+      if (from >= nav.cum[nav.cum.length - 1]) return
+      let i = 0
+      while (i < nav.cum.length - 1 && nav.cum[i + 1] <= from) i++
+      const pts = []
+      for (let k = i; k < nav.coords.length && (k === i || nav.cum[k - 1] < to); k++) pts.push(nav.coords[k])
+      if (pts.length < 2) return
+      const route = s.route
+      s.crossingsAsking = true
+      this.request({ method: 'crossings', params: { pts, from: nav.cum[i] } }, { timeout: 30000 })
+        .then((res) => {
+          // a new route meanwhile: these belong to the old one
+          if (s.route !== route || !res) return
+          const keep = s.crossings.filter((c) => c.along > along - 100)
+          for (const c of res.crossings || []) {
+            if (keep.some((k) => k.text === c.text && Math.abs(k.along - c.along) < 1)) continue
+            keep.push({
+              along: c.along,
+              text: c.text,
+              step: c.step,
+              at: projectPoint(nav.projected, c.at),
+              path: measurePath(c.road.map((p) => projectPoint(nav.projected, p))),
+              busy: c.busy,
+            })
+          }
+          keep.sort((a, b) => a.along - b.along)
+          s.crossings = keep
+          s.crossingsTo = Math.max(s.crossingsTo, res.to || to)
+        })
+        .catch(() => {})
+        .finally(() => {
+          s.crossingsAsking = false
+        })
     },
 
     // Cells keep their frame across reroutes, so the ones held stay valid; only the
@@ -537,8 +712,51 @@ Page(
         s.mapBytes -= cellBytes(c)
         s.cells.delete(k)
       }
+      this.askCells(wanted.map((t) => t.key))
+    },
+
+    // Free ride: the cells around the rider, nearest first, dropping those left far behind
+    feedFreeCells(pos) {
+      const s = this.state
+      const now = Date.now()
+      if (now - s.cellAskedAt < CELL_ASK_EVERY_MS || s.cellsPending.size || this.viewTimer) return
+      s.cellAskedAt = now
+      const [x, y] = projector(s.cellFrame).toXY(pos)
+      const near = (key, max) => {
+        const [cx, cy] = key.split('/').map(Number)
+        return Math.hypot((cx + 0.5) * CELL_M - x, (cy + 0.5) * CELL_M - y) <= max
+      }
+      for (const [k, c] of s.cells) {
+        if (near(k, FREE_DROP_M)) continue
+        s.mapBytes -= cellBytes(c)
+        s.cells.delete(k)
+      }
+      const n = Math.ceil(FREE_RADIUS_M / CELL_M)
+      const x0 = Math.floor(x / CELL_M)
+      const y0 = Math.floor(y / CELL_M)
+      const wanted = []
+      for (let cx = x0 - n; cx <= x0 + n; cx++) {
+        for (let cy = y0 - n; cy <= y0 + n; cy++) {
+          const d = Math.hypot((cx + 0.5) * CELL_M - x, (cy + 0.5) * CELL_M - y)
+          if (d <= FREE_RADIUS_M + CELL_M / 2) wanted.push({ key: `${cx}/${cy}`, d })
+        }
+      }
+      wanted.sort((a, b) => a.d - b.d)
+      this.askCells(wanted.map((t) => t.key))
+    },
+
+    // ask the phone for the cells of `wanted` not held yet, in order, while the buffer has room
+    askCells(wanted) {
+      const s = this.state
       if (!s.connected || s.mapBytes > MAP_BUFFER_KB * 1024) return
-      const keys = wanted.filter((t) => !s.cells.has(t.key)).slice(0, CELL_BATCH).map((t) => t.key)
+      const keys = []
+      let chars = 0
+      for (const k of wanted) {
+        if (s.cells.has(k)) continue
+        chars += k.length + 3
+        if (chars > CELL_ASK_CHARS) break
+        keys.push(k)
+      }
       if (!keys.length) return
       const frame = s.cellFrame
       keys.forEach((k) => s.cellsPending.add(k))
@@ -659,6 +877,8 @@ Page(
       s.lastPos = pos
 
       if (!s.nav) {
+        // free ride asks for a route only when the phone says a destination was picked
+        if (s.free) return this.handleFree(pos)
         if (!s.requesting && Date.now() - s.lastRequest > RETRY_EVERY_MS) this.requestRoute(pos)
         return
       }
@@ -675,6 +895,7 @@ Page(
       s.lastState = st
       s.speed = speed
       this.feedCells(st.along)
+      this.feedCrossings(st.along)
       this.render(st)
       if (!s.connected) this.renderConnection()
 
@@ -721,7 +942,7 @@ Page(
       s.requesting = true
       s.lastRequest = Date.now()
       s.askedFrom = pos
-      if (!s.nav) this.setStatus('Đang tính đường…', '')
+      if (!s.nav && !s.free) this.setStatus('Đang tính đường…', '')
       let stopsPassed = 0
       if (!fresh) stopsPassed = s.lastState ? s.lastState.stopsPassed : (s.route && s.route.w0) || 0
       this.request(
@@ -731,11 +952,17 @@ Page(
         .then((res) => {
           if (res.noDest) {
             if (s.nav) this.endTrip()
+            if (s.free) this.stopFree()
             this.setStatus('Chưa chọn điểm đến', 'Chọn trong app Zepp › GoNav')
             return
           }
+          if (res.free) {
+            if (s.nav) this.endTrip()
+            if (!s.free) this.startFree()
+            return
+          }
           if (res.error) {
-            if (!s.nav) this.setStatus(res.error, '')
+            if (!s.nav && !s.free) this.setStatus(res.error, '')
             return
           }
           if (res.unchanged) return
@@ -743,7 +970,7 @@ Page(
           if (s.lastPos) this.handleFix(s.lastPos)
         })
         .catch(() => {
-          if (!s.nav) this.setStatus('Không kết nối được điện thoại', 'Mở app Zepp rồi thử lại')
+          if (!s.nav && !s.free) this.setStatus('Không kết nối được điện thoại', 'Mở app Zepp rồi thử lại')
         })
         .finally(() => {
           s.requesting = false
@@ -798,6 +1025,10 @@ Page(
       if (s.nav && s.lastState) {
         this.render(s.lastState)
         this.renderMap(true)
+      } else if (s.free) {
+        this.renderFreeText()
+        if (s.lastState) this.renderMap(true)
+        else drawMap(this.mapCanvas, null, null, { w: W, h: H, theme })
       } else {
         drawMap(this.mapCanvas, null, null, { w: W, h: H, theme })
         if (s.statusArgs) this.setStatus(...s.statusArgs)
@@ -852,12 +1083,11 @@ Page(
       this.stopTimer = null
       this.vibrator.stop()
       this.vibrator.start({ mode: SCENES[alert.scene] })
-      if (alert.stopAfterMs) {
-        this.stopTimer = setTimeout(() => {
-          this.stopTimer = null
-          this.vibrator.stop()
-        }, alert.stopAfterMs)
-      }
+      // always stopped by us: some scenes repeat until stopped on the device
+      this.stopTimer = setTimeout(() => {
+        this.stopTimer = null
+        this.vibrator.stop()
+      }, alert.stopAfterMs || alert.durationMs)
       return true
     },
 
@@ -869,15 +1099,17 @@ Page(
     },
 
     // The instruction line: one line at INSTR_SIZE if it fits, else one line smaller, else
-    // two small lines reaching into the bottom padding. A status message (instrTall) also
-    // has the empty arrow row.
+    // two small lines reaching into the bottom padding. A status message (instrTall) has
+    // the arrow row's room too and sits in the middle of the bottom panel.
     fitInstr(text) {
       let size = INSTR_SIZE
       let y = INSTR_Y
       let h = INSTR_H
       if (this.state.instrTall) {
-        y = TURN_Y
-        h = H - BOTTOM_PAD - TURN_Y
+        // centered up and down in the bottom panel (it starts just inside the arrow row)
+        const top = TURN_Y + px(4)
+        h = Math.min(H - top, text ? measure(text, INSTR_SIZE, INSTR_W) + px(6) : 0)
+        y = top + Math.round((H - top - h) / 2)
       } else if (textWidth(text, INSTR_SIZE) > INSTR_W) {
         if (textWidth(text, INSTR_SMALL) <= INSTR_W) size = INSTR_SMALL
         else {
@@ -979,7 +1211,7 @@ Page(
     renderMap(force) {
       const s = this.state
       const st = s.lastState
-      if (!s.nav || !st) return
+      if ((!s.nav && !s.free) || !st) return
       const view = {
         along: st.along,
         lat: st.pos[0],
@@ -1010,8 +1242,48 @@ Page(
         layers: this.visibleCells(s.lastState.pos),
         // cell meters -> route meters
         frame: s.frame,
+        // free ride: the rider in the cells' own meters (no route frame)
+        free: s.nav ? null : projector(s.cellFrame).toXY(st.pos),
         theme: s.theme,
+        // names of the roads the route crosses next (page/labels.js); on a free ride,
+        // of those crossing the road being ridden
+        labeler: this.labeler,
+        labels: !s.nav && s.free ? this.freeLabels(st) : s.nav
+          ? {
+              crossings: s.crossings,
+              along: st.along,
+              // the route ahead the screen can show, above the rider
+              ahead: (RIDER_Y - TOP_Y - TOP_H) * s.mpp,
+              // zoom steps 1-4, near to far (ZOOM_STEPS)
+              step: (s.zoomStep || 0) + 1,
+              zooming: Math.abs(s.mppTarget - s.mpp) > ZOOM_DONE,
+              mppTarget: s.mppTarget,
+              stepMpp: ZOOM_STEP_MPP,
+              now: Date.now(),
+            }
+          : null,
       })
+    },
+
+    // free ride: the crossings ahead in the rider's direction (how far ahead, worked out
+    // again each frame), for the labeler
+    freeLabels(st) {
+      const s = this.state
+      if (st.heading === null || !s.freeCrossings.length) return null
+      const [x, y] = projector(s.cellFrame).toXY(st.pos)
+      const h = (st.heading * Math.PI) / 180
+      for (const c of s.freeCrossings) c.along = (c.at[0] - x) * Math.sin(h) + (c.at[1] - y) * Math.cos(h)
+      s.freeCrossings.sort((a, b) => a.along - b.along)
+      return {
+        crossings: s.freeCrossings,
+        along: 0,
+        ahead: (RIDER_Y - TOP_Y - TOP_H) * s.mpp,
+        step: (s.zoomStep || 0) + 1,
+        zooming: Math.abs(s.mppTarget - s.mpp) > ZOOM_DONE,
+        mppTarget: s.mppTarget,
+        stepMpp: ZOOM_STEP_MPP,
+        now: Date.now(),
+      }
     },
 
     onDestroy() {

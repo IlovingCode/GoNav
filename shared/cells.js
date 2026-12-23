@@ -12,6 +12,9 @@
 //   a: strip of all water area rings
 //   l: { [width]: strip } rivers, canals, streams
 //   r: { [class]: strip } roads (classes as in shared/water.js ROADS)
+//   n: [text, step, [x, y, x, y, ..]][]  street-name lines whose middle is in this cell,
+//      whole (not clipped), meters from the cell corner (page/labels.js lays the name
+//      along them); step = the farthest zoom step it shows at
 // strip = [PEN_UP, x, y, dx, dy, dx, dy, .., PEN_UP, x, y, ..]: each line or ring starts
 // after PEN_UP at x, y meters from the cell corner, then steps by dx, dy meters
 // (one level of detail: the watch's memory is tight, and zoomed out it just leaves the
@@ -147,8 +150,9 @@ function encode(pts, ox, oy) {
 // many cells: the phone does this once per tile and keeps it.
 export function projectTileData(origin, tile) {
   const { toXY } = projector(origin)
-  const { lines, areas, roads } = decodeTileData(tile)
+  const { lines, areas, roads, names } = decodeTileData(tile)
   return {
+    names: names.map((n) => ({ text: n.text, step: n.step, points: n.points.map(toXY) })),
     areas: areas.map((ring) => ring.map(toXY)),
     lines: lines.map((l) => ({ width: WATER_W[l.type] || 2, points: l.points.map(toXY) })),
     roads: roads.map((r) => ({ cls: r.cls, points: r.points.map(toXY) })),
@@ -167,13 +171,21 @@ export function buildCellFrom(key, projected) {
   const y0 = cy * CELL_M
   const x1 = x0 + CELL_M
   const y1 = y0 + CELL_M
-  const cell = { a: [], l: {}, r: {} }
+  const cell = { a: [], l: {}, r: {}, n: [] }
   // encode starts from the corner, so its first pair is the line's start
   const add = (strip, pts) => {
     strip.push(PEN_UP)
     for (const v of encode(pts, x0, y0)) strip.push(v)
   }
-  for (const { lines, areas, roads } of projected) {
+  for (const { lines, areas, roads, names = [] } of projected) {
+    // each name line is in one tile only; here it goes to the cell under its middle
+    for (const { text, step, points } of names) {
+      const [mx, my] = points[points.length >> 1]
+      if (mx < x0 || mx >= x1 || my < y0 || my >= y1) continue
+      const flat = []
+      for (const [x, y] of points) flat.push(Math.round(x - x0), Math.round(y - y0))
+      cell.n.push([text, step, flat])
+    }
     for (const ring of areas) {
       const clipped = clipRing(ring, x0, y0, x1, y1)
       if (clipped) add(cell.a, clipped)

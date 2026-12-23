@@ -9,9 +9,11 @@
 // only tiles inside the chosen regions are (re)written. One global tile grid serves the
 // whole country, so regions can be built one at a time: earlier tiles are kept.
 //
-// Output: data/tiles/<z>/<x>/<y>.json, each { l, a, r }, clipped to the tile:
+// Output: data/tiles/<z>/<x>/<y>.json, each { l, a, r, n }, clipped to the tile:
 //   l, a  water lines and areas, in the format of shared/water.js
 //   r     roads: [class, c][], class from ROADS in shared/water.js
+//   n     street-name lines (scripts/road-names.mjs): [text, step, c][], whole (not
+//         clipped), in the tile holding their middle; step = farthest zoom step to show at
 // The side service fetches the tiles along a route instead of asking Overpass.
 
 import { execFileSync } from 'node:child_process'
@@ -21,6 +23,7 @@ import { simplify, toXY } from '../shared/geo.js'
 import { encodeCoords } from '../shared/route.js'
 import { tileOf, tileToLatLon } from '../shared/mvt.js'
 import { ROADS, WATERWAYS } from '../shared/water.js'
+import { labelLines } from './road-names.mjs'
 
 const REGIONS = JSON.parse(readFileSync(new URL('./regions.json', import.meta.url), 'utf8'))
 // smallest OSM-style tiles (~2.4 km here): detail comes from the simplify tolerances below,
@@ -145,6 +148,9 @@ async function main() {
 
   if (!existsSync(SOURCE)) throw new Error(`missing ${SOURCE}, see the header of this script`)
   mkdirSync(WORK, { recursive: true })
+  // zeus dev rewrites the root .gitignore, dropping its data/ line: keep data/ out of git
+  // from inside it
+  if (!existsSync('data/.gitignore')) writeFileSync('data/.gitignore', '*\n')
   const water = `${WORK}/water.osm.pbf`
   const roads = `${WORK}/roads.osm.pbf`
   const geo = `${WORK}/water.geojsonseq`
@@ -162,15 +168,17 @@ async function main() {
 
   const tiles = new Map()
   // features reaching outside the chosen regions go to a throwaway bucket
-  const skip = { l: [], a: [], r: [] }
+  const skip = { l: [], a: [], r: [], n: [] }
   const tile = (x, y) => {
     const k = `${x}/${y}`
     if (!wanted.has(k)) return skip
-    if (!tiles.has(k)) tiles.set(k, { l: [], a: [], r: [] })
+    if (!tiles.has(k)) tiles.set(k, { l: [], a: [], r: [], n: [] })
     return tiles.get(k)
   }
   const inRegions = (coords) => tilesOf(coords).some(([x, y]) => wanted.has(`${x}/${y}`))
-  const stats = { lines: 0, areas: 0, smallAreas: 0, roads: {} }
+  const stats = { lines: 0, areas: 0, smallAreas: 0, roads: {}, labels: 0 }
+  // named roads, for the street-name lines
+  const named = []
   // a line split into the tiles it crosses
   const addLine = (line, push) => {
     for (const [x, y] of tilesOf(line)) {
@@ -188,7 +196,19 @@ async function main() {
     if (!inRegions(line)) continue
     stats.roads[cls] = (stats.roads[cls] || 0) + 1
     addLine(line, (t, piece) => t.r.push([cls, piece]))
+    const p = f.properties
+    const name = p['name:vi'] || p.name
+    // only named roads get a street-name line (the number alone is no label)
+    if (name) named.push({ name, ref: p.ref, cls, points: line })
   }
+  // street names: whole lines, each in the tile under its middle
+  const labels = labelLines(named)
+  for (const { text, step, points } of labels) {
+    const mid = points[points.length >> 1]
+    const [x, y] = tileOf(mid[0], mid[1], Z)
+    tile(x, y).n.push([text, step, points])
+  }
+  stats.labels = labels.length
 
   const rl = createInterface({ input: createReadStream(geo) })
   for await (const raw of rl) {
@@ -234,6 +254,7 @@ async function main() {
       l: t.l.map(([type, pts]) => [type, encodeCoords(pts)]),
       a: t.a.map((pts) => encodeCoords(pts)),
       r: t.r.map(([cls, pts]) => [cls, encodeCoords(pts)]),
+      ...(t.n.length ? { n: t.n.map(([text, step, pts]) => [text, step, encodeCoords(pts)]) } : {}),
     })
     const [x, y] = k.split('/')
     mkdirSync(`${OUT}/${Z}/${x}`, { recursive: true })
@@ -260,6 +281,7 @@ async function main() {
     `\n${stats.lines} rivers/canals/streams, ${stats.areas} water areas (${stats.smallAreas} ponds under ${MIN_AREA_M2} m² dropped)`,
   )
   console.log(`roads by class: ${JSON.stringify(stats.roads)}`)
+  console.log(`street-name lines: ${stats.labels}`)
   console.log(`${tiles.size} tiles at z${Z}, ${(bytes / 1024 / 1024).toFixed(1)} MB, biggest ${biggest[0]} ${(biggest[1] / 1024).toFixed(0)} KB`)
   console.log(`source ${(statSync(SOURCE).size / 1024 / 1024).toFixed(0)} MB`)
 }

@@ -2,12 +2,17 @@ import { BaseSideService } from '@zeppos/zml/base-side'
 import { parseCoords, placeId } from '../shared/coords.js'
 import { extractUrl, isFullMapsUrl, isGoogleMapsUrl, parseDirectionsUrl } from '../shared/gmaps.js'
 import { decodeCoords } from '../shared/route.js'
-import { fetchRoute, fetchSpeedLimits, searchPlaces } from './routing.js'
+import { fetchRoute, fetchSpeedLimits } from './routing.js'
+import { findPlaces, prepare } from '../shared/search.js'
 import { tilesAlong, TILE_Z } from '../shared/tiles.js'
 import { buildCellFrom, projectTileData, tilesForCell } from '../shared/cells.js'
+import { findCrossings, roadAhead } from '../shared/crossings.js'
+import { decodeTileData } from '../shared/water.js'
+import { tileOf } from '../shared/mvt.js'
 
 // Settings keys shared with setting/index.js. Values are JSON strings.
-//   dest           {name, detail, lat, lon, id, stops?}   chosen destination;
+//   dest           {name, detail, lat, lon, id, stops?}   chosen destination, or
+//                  {free: true, name} to ride without one (map only);
 //                  stops = [{lat, lon, name, via?}] from a Google Maps link, destination last
 //   query          {q, t}                          search request from settings
 //   results        place[]                         search results shown in settings
@@ -30,6 +35,10 @@ function readJSON(settings, key, fallback) {
 // (scripts/publish-tiles.sh). For local testing: python3 -m http.server 8765 --bind 0.0.0.0
 // in the project and 'http://<mac on the same Wi-Fi>:8765/data/tiles'
 const TILE_HOST = 'https://raw.githubusercontent.com/IlovingCode/GoNav/gh-pages/tiles'
+// our own place search (scripts/build-search.mjs), published next to the tiles
+const SEARCH_HOST = TILE_HOST.replace(/\/tiles$/, '/search')
+// search files kept in memory between searches
+const SEARCH_CACHE = 40
 // parallel tile downloads
 const TILE_FETCHES = 6
 // one Bluetooth reply carries about this much cell JSON at most: the watch parses it on
@@ -45,18 +54,15 @@ AppSideService(
         // route's first point), in key order, up to TILE_REPLY_BYTES per reply. Keys left
         // out are simply asked for again.
         const { origin, keys = [] } = req.params || {}
-        this.getCells(origin, keys).then((all) => {
-          const cells = {}
-          let size = 0
-          for (const key of keys) {
-            if (!(key in all)) continue
-            const n = JSON.stringify(all[key]).length
-            if (size && size + n > TILE_REPLY_BYTES) break
-            cells[key] = all[key]
-            size += n
-          }
-          res(null, { cells })
-        })
+        this.getCells(origin, keys, TILE_REPLY_BYTES).then((cells) => res(null, { cells }))
+        return
+      }
+      if (req.method === 'crossings') {
+        // named roads crossing the route section the watch sent (its next few km)
+        this.getCrossings(req.params || {}).then(
+          (result) => res(null, result),
+          () => res(null, { crossings: [] }),
+        )
         return
       }
       if (req.method === 'theme') {
@@ -78,6 +84,8 @@ AppSideService(
       // no destination (never picked, or the trip was ended in the settings): the watch
       // drops any route it still holds
       if (!dest) return { noDest: true, error: 'Chưa chọn điểm đến. Mở app Zepp › cài đặt của app' }
+      // free ride picked in the settings: the watch shows the map around the rider
+      if (dest.free) return { free: true }
 
       const avoid = settings.getItem('avoidMotorway') !== 'false'
       const id = `${dest.id}|${avoid ? 'a' : 'm'}|v`
@@ -101,7 +109,9 @@ AppSideService(
     },
 
     // cells built from the z14 tiles under them, remembered per route frame
-    async getCells(origin, keys) {
+    // Cells for `keys` in order, built one at a time until they fill `budget` bytes of
+    // JSON (at least one): nothing past what fits in the reply is built
+    async getCells(origin, keys, budget) {
       if (!this.cellCache || this.cellOrigin !== String(origin)) {
         this.cellCache = new Map()
         // z14 tiles decoded and projected into this frame, shared by the cells over them
@@ -109,6 +119,7 @@ AppSideService(
         this.cellOrigin = String(origin)
       }
       const out = {}
+      let size = 0
       for (const key of keys) {
         if (!this.cellCache.has(key)) {
           const tileKeys = tilesForCell(origin, key, TILE_Z)
@@ -121,9 +132,15 @@ AppSideService(
             if (!this.projectedTiles.has(k)) this.projectedTiles.set(k, projectTileData(origin, tiles[k]))
             projected.push(this.projectedTiles.get(k))
           }
-          this.cellCache.set(key, buildCellFrom(key, projected))
+          const cell = buildCellFrom(key, projected)
+          cell.size = JSON.stringify(cell).length
+          this.cellCache.set(key, cell)
         }
-        out[key] = this.cellCache.get(key)
+        const cell = this.cellCache.get(key)
+        if (size && size + cell.size > budget) break
+        // (the street-name lines stay here: the watch gets names as crossings)
+        out[key] = { a: cell.a, l: cell.l, r: cell.r }
+        size += cell.size
       }
       return out
     },
@@ -164,6 +181,99 @@ AppSideService(
       return p
     },
 
+    // Named roads crossing a route section: { pts: [lat, lon][], from: meters along the
+    // route at pts[0] } -> { crossings: [{ along, text, step, at, road }], to }, in order,
+    // as many as fit a reply; `to` is how far along they are complete.
+    // Free ride, { pos, heading }: the same along the named road being ridden, from the
+    // rider onwards (shared/crossings.js roadAhead), with `road` its name (null: not on one)
+    async getCrossings({ pts = [], from = 0, pos, heading }) {
+      if (pos) {
+        // the road ahead runs up to 2 km from the rider
+        const roads = await this.namesAround([pos], 0.025)
+        const ahead = roadAhead(roads, pos, heading || 0)
+        if (!ahead) return { crossings: [], road: null }
+        return { ...this.packCrossings(findCrossings(ahead.section, 0, roads)), road: ahead.text }
+      }
+      if (pts.length < 2) return { crossings: [], to: from }
+      const result = this.packCrossings(findCrossings(pts, from, await this.namesAround(pts)))
+      if (result.to !== undefined) return result
+      let length = 0
+      for (let i = 1; i < pts.length; i++) {
+        const k = Math.cos((pts[i][0] * Math.PI) / 180)
+        length += Math.hypot(pts[i][0] - pts[i - 1][0], (pts[i][1] - pts[i - 1][1]) * k) * 111195
+      }
+      return { crossings: result.crossings, to: from + length }
+    },
+
+    // the street-name lines (tiles' `n`) of the tiles under these points and `pad`
+    // degrees around (a road's length: names are whole lines filed under their middle)
+    async namesAround(pts, pad = 0.01) {
+      let s = 90
+      let w = 180
+      let n = -90
+      let e = -180
+      for (const [lat, lon] of pts) {
+        s = Math.min(s, lat)
+        n = Math.max(n, lat)
+        w = Math.min(w, lon)
+        e = Math.max(e, lon)
+      }
+      const [x0, y0] = tileOf(n + pad, w - pad, TILE_Z)
+      const [x1, y1] = tileOf(s - pad, e + pad, TILE_Z)
+      const keys = []
+      for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) keys.push(`${x}/${y}`)
+      const tiles = await this.getTiles(keys)
+      const roads = []
+      for (const k of keys) if (tiles[k]) roads.push(...decodeTileData(tiles[k]).names)
+      return roads
+    },
+
+    // crossings for a reply, in order, as many as fit; `to` = along of the last one when
+    // some were left out
+    packCrossings(all) {
+      const round = ([lat, lon]) => [Math.round(lat * 1e5) / 1e5, Math.round(lon * 1e5) / 1e5]
+      const crossings = []
+      let size = 0
+      for (const c of all) {
+        const item = { along: Math.round(c.along), text: c.text, step: c.step, at: round(c.at), road: c.road.map(round), busy: c.busy }
+        const bytes = JSON.stringify(item).length
+        if (crossings.length && size + bytes > TILE_REPLY_BYTES) return { crossings, to: crossings[crossings.length - 1].along }
+        crossings.push(item)
+        size += bytes
+      }
+      return { crossings }
+    },
+
+    // one search file (index.json, top.json, l/<key>.json), parsed and kept
+    searchFile(path) {
+      if (!this.searchCache) this.searchCache = new Map()
+      const cache = this.searchCache
+      if (cache.has(path)) return cache.get(path)
+      const p = this.fetch({ url: `${SEARCH_HOST}/${path}`, method: 'GET' })
+        .then(async (res) => {
+          if (res.status !== 200) throw new Error(`search ${res.status}`)
+          const body = typeof res.body === 'string' ? JSON.parse(res.body) : res.body
+          if (path === 'index.json') return body
+          return prepare(body, (await this.searchFile('index.json')).kinds)
+        })
+        .catch((e) => {
+          cache.delete(path)
+          throw e
+        })
+      cache.set(path, p)
+      // forget the oldest leaves (the index and top list stay)
+      for (const k of cache.keys()) {
+        if (cache.size <= SEARCH_CACHE) break
+        if (k.startsWith('l/')) cache.delete(k)
+      }
+      return p
+    },
+
+    // Places for `q` (shared/search.js), around the rider's last position
+    findPlaces(q) {
+      return findPlaces(q, readJSON(this.settings, 'lastPos', null), (path) => this.searchFile(path))
+    },
+
     onSettingsChange({ key }) {
       if (key === 'query') return this.search()
       if (key === 'theme') {
@@ -194,7 +304,7 @@ AppSideService(
 
       settings.setItem('searchStatus', 'Đang tìm…')
       try {
-        const results = await searchPlaces((o) => this.fetch(o), q)
+        const results = await this.findPlaces(q)
         settings.setItem('results', JSON.stringify(results.map((p) => ({ ...p, id: placeId(p) }))))
         settings.setItem('searchStatus', results.length ? '' : 'Không tìm thấy. Thử tên khác hoặc dán toạ độ')
       } catch (e) {
@@ -248,9 +358,7 @@ AppSideService(
         for (const s of stops) {
           if (s.lat !== undefined) continue
           status(`Đang tìm "${s.name}"…`)
-          // Nominatim allows 1 request/second
-          await new Promise((r) => setTimeout(r, 1100))
-          const found = await searchPlaces(fetch, s.name)
+          const found = await this.findPlaces(s.name)
           if (!found.length) return status(`Không tìm thấy điểm "${s.name}" trong link`)
           s.lat = found[0].lat
           s.lon = found[0].lon

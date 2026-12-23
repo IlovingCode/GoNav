@@ -8,10 +8,9 @@ test('only built-in scenes, each alert a different one, none of the 20 ms SHORT_
   const scenes = Object.values(ALERTS).map((a) => a.scene)
   scenes.forEach((s) => assert.ok(builtIn.includes(s), s))
   assert.equal(new Set(scenes).size, scenes.length)
-  // scenes that never stop on their own must be stopped
-  Object.values(ALERTS)
-    .filter((a) => a.scene === 'CALL' || a.scene === 'TIMER')
-    .forEach((a) => assert.ok(a.stopAfterMs > 0))
+  // every alert is stopped: CALL and TIMER never stop on their own, and on the device
+  // the turn scenes kept going as well
+  Object.values(ALERTS).forEach((a) => assert.ok(a.stopAfterMs >= a.durationMs))
 })
 
 test('the "soon" and "now" turn buzzes feel different', () => {

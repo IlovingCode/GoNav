@@ -60,17 +60,28 @@ AppSettingsPage({
             dest.stops.filter((s) => !s.via).map((s, i) => `${i + 1}. ${s.name}`),
           )
         : null,
-      line({ fontSize: '13px', color: '#888', marginTop: '6px' }, 'Mở app trên đồng hồ để tải lộ trình mới.'),
-      dest
-        ? View({ style: { marginTop: '10px' } }, [
-            Button({
+      line(
+        { fontSize: '13px', color: '#888', marginTop: '6px' },
+        dest && dest.free ? 'Bản đồ quanh bạn, không dẫn đường.' : 'Mở app trên đồng hồ để tải lộ trình mới.',
+      ),
+      View({ style: { display: 'flex', flexDirection: 'row', marginTop: '10px' } }, [
+        dest && dest.free
+          ? null
+          : Button({
+              label: 'Đi tự do',
+              style: { fontSize: '14px', marginRight: '8px', borderRadius: '16px', background: '#1a73e8', color: '#ffffff' },
+              // no destination, just the map around the rider (app-side route() -> { free })
+              onClick: () => storage.setItem('dest', JSON.stringify({ free: true, name: 'Đi tự do', id: 'free', t: Date.now() })),
+            }),
+        dest
+          ? Button({
               label: 'Kết thúc chuyến đi',
               style: { fontSize: '14px', borderRadius: '16px', background: '#e8eaed', color: '#c5221f' },
-              // the watch drops its saved route the next time it asks (app-side route())
+              // the watch drops its saved route or free map the next time it asks (app-side route())
               onClick: () => storage.setItem('dest', ''),
-            }),
-          ])
-        : null,
+            })
+          : null,
+      ].filter(Boolean)),
 
       View({ style: { marginTop: '20px' } }, [
         TextInput({
