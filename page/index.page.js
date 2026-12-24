@@ -171,6 +171,35 @@ const TURN_X = Math.round((W - ARROW - px(10) - px(134)) / 2)
 const DIST_X = TURN_X + ARROW + px(10)
 // dim panels, square, flush against the screen edges (colour and alpha from the theme)
 const PANEL_PAD = px(10)
+// Guidance screen (settings: screen = 'guide'): no map; the turn arrow big (drawn on the
+// map canvas), the distance and the instruction stacked under it, the stack centered up
+// and down below the top line; the speed sign and top line stay where they are
+const GUIDE_ARROW = px(190)
+const GUIDE_DIST_SIZE = px(64)
+const GUIDE_DIST_H = px(80)
+const GUIDE_BG = 0x000000
+const GUIDE_TOP = TOP_Y + TOP_H + px(4)
+const GUIDE_ARROW_X = Math.round((W - GUIDE_ARROW) / 2)
+// a turn arrow leaves about this share of its box empty above it: center what is seen
+const GUIDE_ARROW_GAP = 0.24
+const GUIDE_ARROW_Y =
+  GUIDE_TOP +
+  Math.round((H - GUIDE_TOP - (GUIDE_ARROW * (1 - GUIDE_ARROW_GAP) + GUIDE_DIST_H + INSTR_H)) / 2) -
+  Math.round(GUIDE_ARROW * GUIDE_ARROW_GAP)
+const GUIDE_DIST_Y = GUIDE_ARROW_Y + GUIDE_ARROW
+const GUIDE_INSTR_Y = GUIDE_DIST_Y + GUIDE_DIST_H
+
+// A canvas seen `ox, oy` further in, for the arrow drawings (they draw from 0, 0);
+// clearing paints `bg` (the map canvas shows no map then)
+function shifted(canvas, ox, oy, bg) {
+  const pt = (p) => ({ x: p.x + ox, y: p.y + oy })
+  return {
+    clear: (r) => canvas.drawRect({ x1: r.x + ox, y1: r.y + oy, x2: r.x + ox + r.w, y2: r.y + oy + r.h, color: bg }),
+    drawPoly: (o) => canvas.drawPoly({ ...o, data_array: o.data_array.map(pt) }),
+    drawCircle: (o) => canvas.drawCircle({ ...o, center_x: o.center_x + ox, center_y: o.center_y + oy }),
+    strokeCircle: (o) => canvas.strokeCircle({ ...o, center_x: o.center_x + ox, center_y: o.center_y + oy }),
+  }
+}
 // lost-connection warning pill (two lines), under the top line
 const INSET = px(6)
 const CONN_SIZE = px(24)
@@ -330,6 +359,9 @@ Page(
       easing: false,
       // ZOOM_STEPS index fixed in the settings (zoom), -1: by the speed
       fixedZoom: -1,
+      // the settings' screen is the guidance one (no map), and whether it is laid out
+      guidePicked: false,
+      guideShown: false,
       // frames left to reach the targets, and the targets they were counted for
       animLeft: 0,
       animTo: null,
@@ -564,6 +596,7 @@ Page(
       s.arrived = false
       s.cellList = []
       saveRoute(null)
+      this.layoutScreen()
       drawMap(this.mapCanvas, null, null, { w: W, h: H, theme: s.theme })
     },
 
@@ -573,6 +606,7 @@ Page(
     startFree() {
       const s = this.state
       s.free = true
+      this.layoutScreen()
       s.freeCrossings = []
       s.freeAsked = null
       s.statusArgs = null
@@ -954,8 +988,11 @@ Page(
       const st = s.nav.update(pos, speed)
       s.lastState = st
       s.speed = speed
-      this.feedCells(st.along)
-      this.feedCrossings(st.along)
+      // no map on the guidance screen: no map data either
+      if (!this.isGuide()) {
+        this.feedCells(st.along)
+        this.feedCrossings(st.along)
+      }
       this.render(st)
       if (!s.connected) this.renderConnection()
 
@@ -1080,6 +1117,11 @@ Page(
         this.renderMap(true)
       }
       s.fps = Math.max(1, Math.min(16, Math.round(Number(prefs && prefs.frames)) || DEFAULT_FPS))
+      const guide = !!prefs && prefs.screen === 'guide'
+      if (guide !== s.guidePicked) {
+        s.guidePicked = guide
+        if (s.nav && (s.lastState || s.preview)) this.render(s.lastState)
+      }
       const fixed = ZOOM_STEPS.findIndex((z) => z[1] === Number(prefs && prefs.zoom))
       if (fixed !== s.fixedZoom) {
         s.fixedZoom = fixed
@@ -1099,7 +1141,9 @@ Page(
     checkTheme() {
       const s = this.state
       let theme = s.themeMode
-      if (theme === 'auto') {
+      // the guidance screen is black (dark colours on it): the least the screen can light
+      if (this.isGuide()) theme = 'dark'
+      else if (theme === 'auto') {
         if (!s.lastPos) return
         s.themeCheckedAt = Date.now()
         theme = isDaylight(s.lastPos[0], s.lastPos[1], Date.now(), s.theme === 'light') ? 'light' : 'dark'
@@ -1118,6 +1162,8 @@ Page(
       this.shown = {}
       s.arrowKey = ''
       if (s.nav && s.lastState) {
+        // the guidance screen has no map to repaint the background
+        if (this.isGuide()) this.wipeMap()
         this.render(s.lastState)
         this.renderMap(true)
       } else if (s.free) {
@@ -1135,6 +1181,7 @@ Page(
         this.state.instrTall = false
         if (this.shown) this.shown.instrText = null
       }
+      this.layoutScreen()
       // previewing a step: its own standing state, whatever the GPS says
       const preview = this.state.preview
       if (preview) st = preview.state
@@ -1291,8 +1338,9 @@ Page(
     // two small lines reaching into the bottom padding. A status message (instrTall) has
     // the arrow row's room too and sits in the middle of the bottom panel.
     fitInstr(text) {
+      const guide = this.isGuide()
       let size = INSTR_SIZE
-      let y = INSTR_Y
+      let y = guide ? GUIDE_INSTR_Y : INSTR_Y
       let h = INSTR_H
       if (this.state.instrTall) {
         // centered up and down in the bottom panel (it starts just inside the arrow row)
@@ -1303,8 +1351,9 @@ Page(
         if (textWidth(text, INSTR_SMALL) <= INSTR_W) size = INSTR_SMALL
         else {
           size = INSTR_TWO_LINES
-          // up towards the distance row, keeping BOTTOM_PAD under the second line
-          y = INSTR_Y - px(8)
+          // up towards the distance row, keeping BOTTOM_PAD under the second line (the
+          // guidance screen has room below)
+          if (!guide) y = INSTR_Y - px(8)
           h = H - BOTTOM_PAD - y
         }
       }
@@ -1343,20 +1392,70 @@ Page(
       const key = `p${Math.round(deg / 10)}`
       if (this.state.arrowKey === key) return
       this.state.arrowKey = key
-      drawPointer(this.arrowCanvas, deg, ARROW, COLOR.warn)
+      if (this.isGuide()) drawPointer(this.guideCanvas(), deg, GUIDE_ARROW, COLOR.warn)
+      else drawPointer(this.arrowCanvas, deg, ARROW, COLOR.warn)
     },
 
     drawArrow(step, key) {
       if (this.state.arrowKey === key) return
       this.state.arrowKey = key
+      if (this.isGuide()) return drawManeuver(this.guideCanvas(), step, GUIDE_ARROW, COLOR.text, COLOR.dim)
       if (step) drawManeuver(this.arrowCanvas, step, ARROW, COLOR.text, COLOR.dim)
       else this.arrowCanvas.clear({ x: 0, y: 0, w: ARROW, h: ARROW })
+    },
+
+    // the guidance screen is shown: picked in the settings, and navigating (free ride
+    // keeps its map)
+    isGuide() {
+      const s = this.state
+      return s.guidePicked && !!s.nav && !s.free
+    },
+
+    // the map canvas as the big arrow's box
+    guideCanvas() {
+      return shifted(this.mapCanvas, GUIDE_ARROW_X, GUIDE_ARROW_Y, GUIDE_BG)
+    },
+
+    // Switch between the map and the guidance screen when that changed: the bottom panel
+    // and small arrow go, the distance moves under the big arrow, the map is wiped
+    layoutScreen() {
+      const s = this.state
+      const guide = this.isGuide()
+      if (guide === s.guideShown) return
+      s.guideShown = guide
+      // plain black: no see-through bands either
+      this.panels[0].setProperty(prop.VISIBLE, !guide)
+      this.panels[1].setProperty(prop.VISIBLE, !guide && !s.free)
+      // (hiding a canvas doesn't take on this firmware: wipe it instead)
+      this.arrowCanvas.clear({ x: 0, y: 0, w: ARROW, h: ARROW })
+      this.distText.setProperty(
+        prop.MORE,
+        guide
+          ? { x: 0, y: GUIDE_DIST_Y, w: W, h: GUIDE_DIST_H, text_size: GUIDE_DIST_SIZE, align_h: align.CENTER_H }
+          : { x: DIST_X, y: TURN_Y, w: W - DIST_X - px(8), h: ARROW, text_size: DIST_SIZE, align_h: align.LEFT },
+      )
+      if (this.shown) {
+        this.shown.distText = null
+        this.shown.instrText = null
+      }
+      s.arrowKey = ''
+      s.lastDrawn = null
+      this.wipeMap()
+      // black and dark colours on the guidance screen, the settings' theme on the map
+      this.checkTheme()
+    },
+
+    // the map canvas without a map: black on the guidance screen, else the map's colour
+    wipeMap() {
+      if (this.isGuide()) this.mapCanvas.drawRect({ x1: 0, y1: 0, x2: W, y2: H, color: GUIDE_BG })
+      else drawMap(this.mapCanvas, null, null, { w: W, h: H, theme: this.state.theme })
     },
 
     // pick the direction and scale the map should move to, then ease towards them on the
     // animation's own ticks
     aimMap(st) {
       const s = this.state
+      if (this.isGuide()) return
       // previewing: turned along the route there even when standing still
       if (s.speed >= ROTATE_MIN_KMH || s.preview) {
         const target = st.offRoute
@@ -1444,7 +1543,7 @@ Page(
     // route state (standing at a light costs nothing). `force` for new map data or a new route.
     renderMap(force) {
       const s = this.state
-      if ((!s.nav && !s.free) || (!s.lastState && !s.preview)) return
+      if ((!s.nav && !s.free) || (!s.lastState && !s.preview) || this.isGuide()) return
       const st = this.shownState()
       const view = {
         along: st.along,

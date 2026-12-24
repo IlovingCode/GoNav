@@ -201,3 +201,20 @@ test('names are kept apart at the farthest zoom step both show at', () => {
   l2.draw(b, view({ crossings: low, now: 10250 }))
   assert.ok(b.polys[0].length > alone.polys[0].length)
 })
+
+test('upright for the reader: with the screen read turned, a name may read the other way', () => {
+  // a road going up-left to down-right at 60° on screen: reads downwards as it is
+  const path = measure([[-100, 173], [100, -173]])
+  const c = { along: 120, text: 'Lê Lợi', step: 2, at: [0, 120], path: measure([[-400, 120], [0, 120], [400, 120]]) }
+  const first = (tilt) => {
+    const l = createLabeler()
+    const log = canvasLog()
+    l.draw(log, view({ crossings: [{ ...c, path }], tilt }))
+    return log.polys[0]
+  }
+  // read turned 60° clockwise the same name goes the other way along its road
+  const plain = first(0)
+  const turned = first(-60)
+  assert.ok(plain && turned)
+  assert.notDeepEqual(plain, turned)
+})

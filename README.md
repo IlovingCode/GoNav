@@ -81,6 +81,9 @@ iPhone (app Zepp)                                Đồng hồ Bip 6
    còn lại; dòng trên cùng ghi "Xem trước") và đứng đó; rung vẫn báo theo vị trí thật.
    Bấm **Bắt đầu** để quay lại theo vị trí của bạn.
 
+   **MÀN HÌNH KHI DẪN ĐƯỜNG** › **Chỉ dẫn**: không bản đồ, nền đen, mũi tên rẽ to và khoảng cách ở giữa; đồng hồ
+   không tải bản đồ nên đỡ tốn pin. Đi tự do vẫn hiện bản đồ.
+
    Trong cài đặt: **HƯỚNG BẢN ĐỒ** xoay chiều đi tới chéo một góc (±30° hoặc ±60°) cho hợp góc nhìn đồng hồ trên tay;
    **SỐ KHUNG HÌNH MỖI GIÂY** (1, 2, 4, 8 hoặc 16, mặc định 4) là số lần vẽ bản đồ mỗi giây, cả khi xoay/zoom; trên 1 thì giữa 2 lần GPS
    vị trí được đoán trước theo tốc độ để bản đồ chạy mượt.

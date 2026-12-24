@@ -34,6 +34,7 @@ import { tileOf } from '../shared/mvt.js'
 //   preview        {at, i, t}                      a step tapped in that list, shown on the watch
 //   mode           'nav' | 'preview'               watch follows the rider, or shows a step (paused)
 //   zoom           'auto' | '0.5' '1' '1.5' '2' '3'  meters per px fixed, or by the speed
+//   screen         'map' | 'guide'                 navigating: the map, or the turn arrow alone
 //   valhallaUrl    string                          own Valhalla server; empty: the public one
 
 function readJSON(settings, key, fallback) {
@@ -312,6 +313,7 @@ AppSideService(
         tilt: Number(this.settings.getItem('mapTilt')) || 0,
         frames: Number(this.settings.getItem('frames')) || 4,
         zoom: this.settings.getItem('zoom') || 'auto',
+        screen: this.settings.getItem('screen') || 'map',
       }
     },
 
@@ -322,7 +324,7 @@ AppSideService(
 
     onSettingsChange({ key }) {
       if (key === 'query') return this.search()
-      if (key === 'theme' || key === 'vibes' || key === 'mapTilt' || key === 'frames' || key === 'zoom') {
+      if (key === 'theme' || key === 'vibes' || key === 'mapTilt' || key === 'frames' || key === 'zoom' || key === 'screen') {
         this.call({ method: 'prefs', params: this.prefs() }).catch(() => {})
         return
       }

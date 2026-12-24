@@ -411,7 +411,7 @@ export function drawMap(canvas, nav, state, view) {
   // names of the roads the route crosses next (page/labels.js), over the route, under
   // the rider
   if (view.labeler && view.labels) {
-    view.labeler.draw(canvas, { ...view.labels, toScreen, rot, mpp: metersPerPx, w, h, color: C.label })
+    view.labeler.draw(canvas, { ...view.labels, toScreen, rot, tilt: view.tilt, mpp: metersPerPx, w, h, color: C.label })
   }
 
   // previewing a step (the page's startPreview): a red dot where the rider would stand,

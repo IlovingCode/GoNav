@@ -175,11 +175,18 @@ function clash(a, b, stepMpp) {
 
 // reading left to right on screen (bottom to top when nearly vertical); laid from the
 // other end otherwise
+// v.tilt: degrees the screen is read turned clockwise (the map tilt setting): upright is
+// judged in the reader's frame
 function needsFlip(label, v) {
   const at = label.at
   const a = v.toScreen(at[0].x, at[0].y)
   const b = v.toScreen(at[at.length - 1].x, at[at.length - 1].y)
-  return Math.abs(b[0] - a[0]) < Math.abs(b[1] - a[1]) * 0.15 ? b[1] > a[1] : b[0] < a[0]
+  const t = ((v.tilt || 0) * Math.PI) / 180
+  const sx = b[0] - a[0]
+  const sy = b[1] - a[1]
+  const dx = sx * Math.cos(t) + sy * Math.sin(t)
+  const dy = -sx * Math.sin(t) + sy * Math.cos(t)
+  return Math.abs(dx) < Math.abs(dy) * 0.15 ? dy > 0 : dx < 0
 }
 
 // A name for crossing c (route meters: c.at, c.path): on the crossing road beside the

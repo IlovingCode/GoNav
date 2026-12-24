@@ -248,6 +248,20 @@ AppSettingsPage({
         'Tự động: nền sáng ban ngày, nền tối từ lúc mặt trời lặn, tính theo vị trí GPS.',
       ),
 
+      line({ fontSize: '14px', color: '#888', marginTop: '20px' }, 'MÀN HÌNH KHI DẪN ĐƯỜNG', true),
+      pills(
+        [
+          ['map', 'Bản đồ'],
+          ['guide', 'Chỉ dẫn'],
+        ],
+        storage.getItem('screen') || 'map',
+        (v) => storage.setItem('screen', v),
+      ),
+      line(
+        { fontSize: '12px', color: '#999', marginTop: '4px' },
+        'Chỉ dẫn: không bản đồ, mũi tên rẽ to và khoảng cách ở giữa; không tải bản đồ, đỡ tốn pin. Đi tự do vẫn hiện bản đồ.',
+      ),
+
       line({ fontSize: '14px', color: '#888', marginTop: '20px' }, 'HƯỚNG BẢN ĐỒ', true),
       pills(
         [-60, -30, 0, 30, 60].map((d) => [d, d < 0 ? `↖ ${-d}°` : d > 0 ? `↗ ${d}°` : 'Thẳng']),
