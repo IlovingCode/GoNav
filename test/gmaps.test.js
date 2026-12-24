@@ -163,3 +163,27 @@ test('long multi-stop trip is chunked at a stop that fits the server limit', asy
   assert.deepEqual([last[1], last[4]], ['waypoint', 'Phủ Lý'])
   assert.ok(route.rest > 250000)
 })
+
+test('own Valhalla server from the settings, the public one when it cannot be reached', async () => {
+  const urls = []
+  const valhalla = fakeValhalla([])
+  const fetch = (o) => {
+    urls.push(o.url)
+    if (o.url.startsWith('http://10.0.0.2')) throw new Error('unreachable')
+    return valhalla(o)
+  }
+  const stops = [{ name: 'Phủ Lý', lat: 20.5411, lon: 105.9122 }]
+  await fetchRoute(fetch, [21.0285, 105.8542], stops, true, 0, 'https://my.host:8002/route/')
+  assert.deepEqual(urls, ['https://my.host:8002/route'])
+  urls.length = 0
+  await fetchRoute(fetch, [21.0285, 105.8542], stops, true, 0, '10.0.0.2:8002')
+  assert.deepEqual(urls, ['http://10.0.0.2:8002/route', 'https://valhalla1.openstreetmap.de/route'])
+})
+
+test('a car is routed as a car, kept off cao tốc only when asked', async () => {
+  const calls = []
+  const stops = [{ name: 'Phủ Lý', lat: 20.5411, lon: 105.9122 }]
+  await fetchRoute(fakeValhalla(calls), [21.0285, 105.8542], stops, false, 0, '', true)
+  await fetchRoute(fakeValhalla(calls), [21.0285, 105.8542], stops, true, 0, '', true)
+  assert.deepEqual(calls.map((c) => [c.costing, c.costing_options.auto.use_highways]), [['auto', 1], ['auto', 0]])
+})

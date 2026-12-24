@@ -1,7 +1,9 @@
 import { BaseSideService } from '@zeppos/zml/base-side'
 import { parseCoords, placeId } from '../shared/coords.js'
 import { extractUrl, isFullMapsUrl, isGoogleMapsUrl, parseDirectionsUrl } from '../shared/gmaps.js'
-import { decodeCoords } from '../shared/route.js'
+import { decodeCoords, decodeSteps } from '../shared/route.js'
+import { cumulative } from '../shared/geo.js'
+import { instruction } from '../shared/text.js'
 import { fetchRoute, fetchSpeedLimits } from './routing.js'
 import { findPlaces, prepare } from '../shared/search.js'
 import { tilesAlong, TILE_Z } from '../shared/tiles.js'
@@ -17,10 +19,22 @@ import { tileOf } from '../shared/mvt.js'
 //   query          {q, t}                          search request from settings
 //   results        place[]                         search results shown in settings
 //   searchStatus   string
-//   avoidMotorway  'true' | 'false'                default true (motorbikes can't use cao tốc)
+//   vehicle        'motorbike' | 'car'             default motorbike: routing and speed limits
+//   avoidMotorway  'true' | 'false'                motorbike, default true (they can't use cao tốc)
+//   carAvoidMotorway 'true' | 'false'              car, default false
 //   lastPos        [lat, lon]                      last watch position
 //   speedAlert     'true' | 'false'                default true: speed limit sign + vibration
 //   theme          'auto' | 'light' | 'dark'       default auto: map colours by the sun
+//   vibes          {turnSoon, turnNow, overspeed, offRoute}: scene name or 'OFF' each
+//                  (shared/haptics.js); missing ones use the defaults
+//   mapTilt        degrees, -60..60                 travel direction drawn turned clockwise from up
+//   frames         '1' '2' '4' '8' '16'            default 4: map frames a second (moving + easing)
+//   steps          {at, steps: [{i, t, d}]}        the route's steps (index, text, meters from
+//                  its start) for the settings list; at: when it was computed
+//   preview        {at, i, t}                      a step tapped in that list, shown on the watch
+//   mode           'nav' | 'preview'               watch follows the rider, or shows a step (paused)
+//   zoom           'auto' | '0.5' '1' '1.5' '2' '3'  meters per px fixed, or by the speed
+//   valhallaUrl    string                          own Valhalla server; empty: the public one
 
 function readJSON(settings, key, fallback) {
   try {
@@ -65,8 +79,10 @@ AppSideService(
         )
         return
       }
-      if (req.method === 'theme') {
-        res(null, { theme: this.settings.getItem('theme') || 'auto' })
+      if (req.method === 'prefs') {
+        // the watch just opened, following the rider
+        this.settings.setItem('mode', 'nav')
+        res(null, this.prefs())
         return
       }
       if (req.method !== 'route') return
@@ -83,21 +99,24 @@ AppSideService(
       const dest = readJSON(settings, 'dest', null)
       // no destination (never picked, or the trip was ended in the settings): the watch
       // drops any route it still holds
+      if (!dest || dest.free) settings.setItem('steps', '')
       if (!dest) return { noDest: true, error: 'Chưa chọn điểm đến. Mở app Zepp › cài đặt của app' }
       // free ride picked in the settings: the watch shows the map around the rider
       if (dest.free) return { free: true }
 
-      const avoid = settings.getItem('avoidMotorway') !== 'false'
-      const id = `${dest.id}|${avoid ? 'a' : 'm'}|v`
+      const car = settings.getItem('vehicle') === 'car'
+      const avoid = car ? settings.getItem('carAvoidMotorway') === 'true' : settings.getItem('avoidMotorway') !== 'false'
+      const id = `${dest.id}|${car ? 'c' : ''}${avoid ? 'a' : 'm'}|v`
       if (have === id) return { unchanged: true }
 
       const stops = dest.stops || [{ lat: dest.lat, lon: dest.lon, name: dest.name }]
       const offset = Math.min(Math.max(0, stopsPassed || 0), stops.length - 1)
       const fetch = (o) => this.fetch(o)
-      const route = await fetchRoute(fetch, from, stops.slice(offset), avoid, offset)
+      const server = settings.getItem('valhallaUrl')
+      const route = await fetchRoute(fetch, from, stops.slice(offset), avoid, offset, server, car)
       if (settings.getItem('speedAlert') !== 'false') {
         try {
-          route.v = await fetchSpeedLimits(fetch, decodeCoords(route.c))
+          route.v = await fetchSpeedLimits(fetch, decodeCoords(route.c), server, car)
         } catch (e) {
           // navigation works without limits
         }
@@ -105,7 +124,23 @@ AppSideService(
       // fetch every map tile along this route now, while the phone has signal, so the
       // watch can keep asking for them over Bluetooth further on
       this.getTiles(tilesAlong(decodeCoords(route.c)).map((t) => t.key)).catch(() => {})
-      return { route: { id, dest: dest.name, ...route } }
+      // `at` tells this computation apart from a reroute to the same destination (same id)
+      const at = Date.now()
+      this.saveSteps(route, at)
+      return { route: { id, at, dest: dest.name, ...route } }
+    },
+
+    // The route's steps for the list in the settings, each with how far it is from where
+    // the route starts; tapping one shows it on the watch ('preview')
+    saveSteps(route, at) {
+      const cum = cumulative(decodeCoords(route.c))
+      const steps = decodeSteps(route.s)
+        .map((st, i) => ({ i, t: instruction(st), d: Math.round(cum[Math.min(st.idx, cum.length - 1)]), type: st.type }))
+        .filter((st) => st.type !== 'depart')
+        .map(({ i, t, d }) => ({ i, t, d }))
+      this.settings.setItem('steps', JSON.stringify({ at, steps }))
+      // a new route on the watch follows the rider
+      this.settings.setItem('mode', 'nav')
     },
 
     // cells built from the z14 tiles under them, remembered per route frame
@@ -269,6 +304,17 @@ AppSideService(
       return p
     },
 
+    // what the watch shows and buzzes by: map colours, a scene per event, map tilt, frame rate
+    prefs() {
+      return {
+        theme: this.settings.getItem('theme') || 'auto',
+        vibes: readJSON(this.settings, 'vibes', {}),
+        tilt: Number(this.settings.getItem('mapTilt')) || 0,
+        frames: Number(this.settings.getItem('frames')) || 4,
+        zoom: this.settings.getItem('zoom') || 'auto',
+      }
+    },
+
     // Places for `q` (shared/search.js), around the rider's last position
     findPlaces(q) {
       return findPlaces(q, readJSON(this.settings, 'lastPos', null), (path) => this.searchFile(path))
@@ -276,11 +322,25 @@ AppSideService(
 
     onSettingsChange({ key }) {
       if (key === 'query') return this.search()
-      if (key === 'theme') {
-        this.call({ method: 'theme', params: { theme: this.settings.getItem('theme') || 'auto' } }).catch(() => {})
+      if (key === 'theme' || key === 'vibes' || key === 'mapTilt' || key === 'frames' || key === 'zoom') {
+        this.call({ method: 'prefs', params: this.prefs() }).catch(() => {})
         return
       }
-      if (key === 'dest' || key === 'avoidMotorway' || key === 'speedAlert') {
+      if (key === 'mode') {
+        const steps = readJSON(this.settings, 'steps', null)
+        if (this.settings.getItem('mode') === 'preview') {
+          if (steps) this.call({ method: 'preview', params: { at: steps.at, i: -1 } }).catch(() => {})
+        } else {
+          this.call({ method: 'follow' }).catch(() => {})
+        }
+        return
+      }
+      if (key === 'preview') {
+        const p = readJSON(this.settings, 'preview', null)
+        if (p) this.call({ method: 'preview', params: { at: p.at, i: p.i } }).catch(() => {})
+        return
+      }
+      if (key === 'dest' || key === 'vehicle' || key === 'avoidMotorway' || key === 'carAvoidMotorway' || key === 'speedAlert') {
         // only reaches the watch if the nav page is open and has talked to us
         this.call({ method: 'dest' }).catch(() => {})
       }

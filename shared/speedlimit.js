@@ -1,22 +1,28 @@
 import { distance } from './geo.js'
 
-// Motorcycle (xe mô tô) limits, Thông tư 38/2024/TT-BGTVT Điều 6, km/h:
+// Limits, Thông tư 38/2024/TT-BGTVT Điều 6-7, km/h:
 //                         đường đôi / 1 chiều ≥2 làn   đường hai chiều / 1 chiều 1 làn
-//   trong khu đông dân cư            60                            50
-//   ngoài khu đông dân cư            70                            60
+//   trong khu đông dân cư            60                            50     (any vehicle)
+//   ngoài khu đông dân cư: xe mô tô  70                            60
+//                          ô tô con  90                            80
+// Cao tốc only by its signs (up to 120); without one a car gets CAR_MOTORWAY.
 // Posted signs win where they exist, which only OSM knows about (sparsely in VN).
 // "Khu đông dân cư" is legally set by signs; we guess it from Valhalla's road
 // density (0-15): Hà Giang city ≈ 5, mountain passes 0-3.
 export const URBAN_DENSITY = 5
 const MIN_RUN_M = 150
 
-export function legalLimit(urban, divided) {
+const CAR_MOTORWAY = 90
+
+// car: an ô tô con, else a xe mô tô
+export function legalLimit(urban, divided, car = false) {
   if (urban) return divided ? 60 : 50
+  if (car) return divided ? 90 : 80
   return divided ? 70 : 60
 }
 
 // -> [limit, estimated]
-export function edgeLimit(edge) {
+export function edgeLimit(edge, car = false) {
   const divided =
     edge.traversability !== undefined &&
     edge.traversability !== 'both' &&
@@ -25,19 +31,20 @@ export function edgeLimit(edge) {
   const tagged = edge.speed_limit
   if (tagged > 0 && tagged < 200) {
     // OSM values are usually the car limit; a motorbike never gets more than its own maximum
-    return [Math.min(tagged, legalLimit(false, divided)), false]
+    return [car ? tagged : Math.min(tagged, legalLimit(false, divided)), false]
   }
-  return [legalLimit(urban, divided), true]
+  if (car && edge.road_class === 'motorway') return [CAR_MOTORWAY, true]
+  return [legalLimit(urban, divided, car), true]
 }
 
 // Valhalla trace_attributes result for the route points -> runs [startIdx, limit, est].
 // limit 0 = unknown. Runs shorter than MIN_RUN_M are absorbed by the previous run
 // so the sign doesn't flicker when the density estimate wobbles inside a town.
-export function limitRuns(trace, points) {
+export function limitRuns(trace, points, car = false) {
   const perPoint = points.map((_, i) => {
     const m = trace.matched_points && trace.matched_points[i]
     const edge = m && m.edge_index !== undefined ? trace.edges[m.edge_index] : null
-    return edge ? edgeLimit(edge) : [0, true]
+    return edge ? edgeLimit(edge, car) : [0, true]
   })
 
   const runs = []

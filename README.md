@@ -24,6 +24,8 @@ iPhone (app Zepp)                                Đồng hồ Bip 6
   Số nhà: đúng căn nếu OSM có số đó, đoán giữa hai số gần nhất cùng dãy, không thì đưa tới đường
   (dữ liệu số nhà ở Việt Nam còn rất ít).
 - **Tính đường:** Valhalla, chế độ `motor_scooter`, **né cao tốc**. Có thể tắt trong cài đặt.
+  Chọn **Ô tô** trong cài đặt (PHƯƠNG TIỆN) thì tính theo chế độ `auto`, được đi cao tốc (có nút tránh cao tốc riêng),
+  và biển tốc độ ước tính theo giới hạn ô tô: ngoài khu dân cư 90/80, cao tốc không có biển trong OSM thì 90.
   Server công cộng giới hạn 200 km mỗi lần, nên tuyến dài được tính cuốn chiếu từng chặng khoảng 140 km.
   Còn khoảng 15 km tới cuối chặng thì đồng hồ tự xin chặng tiếp theo.
 - **Lệch tuyến:** cách đường hơn 45 m trong 3 lần GPS liên tiếp thì rung và tự tính lại đường (cần kết nối điện thoại).
@@ -32,19 +34,23 @@ iPhone (app Zepp)                                Đồng hồ Bip 6
   thay vì nhảy sang nhánh đèo bên kia. Khi đứng yên chưa biết hướng đi thì ghi hướng la bàn (ví dụ "hướng Tây").
 - **Chỉ báo bằng rung, không có giọng nói**, dùng các kiểu rung có sẵn của đồng hồ ([shared/haptics.js](shared/haptics.js)):
 
-  | Kiểu rung (có sẵn) | Nghĩa |
+  | Kiểu rung mặc định (có sẵn) | Nghĩa |
   | --- | --- |
   | `DURATION`: 1 nhịp dài | còn khoảng **10 giây** tới chỗ rẽ, điểm dừng hoặc điểm đến, tính theo tốc độ hiện tại, trong khoảng 80–200 m (30 km/h ≈ 85 m, 60 km/h ≈ 165 m, từ 72 km/h trở lên 200 m) |
   | `STRONG_REMINDER`: 4 nhịp mạnh | còn khoảng **4 giây**, rẽ ngay, trong khoảng 25–50 m (20 km/h ≈ 25 m, 30 km/h ≈ 33 m, từ 45 km/h trở lên 50 m) |
   | `CALL`: kiểu cuộc gọi, tự tắt sau 1,5 giây | chạy quá tốc độ |
   | `TIMER`: kiểu báo thức, tự tắt sau 1,5 giây | lệch tuyến, đang tính lại |
 
+  Mỗi sự kiện đổi được kiểu rung hoặc tắt trong cài đặt (**KIỂU RUNG**): 1 nhịp dài, 1 nhịp rất dài (`DURATION_LONG`),
+  4 nhịp mạnh, thông báo (`NOTIFICATION`), cuộc gọi, báo thức. Thời gian rung đi theo kiểu, app luôn tự dừng rung
+  (`SCENE_TIMES` trong [shared/haptics.js](shared/haptics.js)).
+
   Mỗi mốc chỉ rung 1 lần. Nếu chỗ rẽ xuất hiện khi đã ở trong một mốc (vừa rẽ xong đã phải rẽ tiếp), app rung ngay mốc
   gần nhất đã lọt vào, miễn là còn hơn 15 m tới chỗ rẽ. Các mốc xa hơn đã đi qua thì bỏ.
 
   Đi thẳng qua chỗ đường đổi tên thì không rung. Hai cảnh báo trùng lúc thì báo rẽ được ưu tiên, cảnh báo tốc độ được nhắc lại ở lần GPS sau.
 - **Mất kết nối điện thoại:** lộ trình đã lưu trên đồng hồ vẫn dùng được. Chỉ không tính lại được khi đi sai.
-- Bản đồ tự zoom theo tốc độ: dưới 20 km/h 1 m/px, 20–50 km/h 2 m/px, 50–80 km/h 3 m/px, trên 80 km/h 4 m/px.
+- Bản đồ tự zoom theo tốc độ: dưới 20 km/h 0,5 m/px, 20–50 km/h 1 m/px, 50–80 km/h 1,5 m/px, 80–100 km/h 2 m/px, trên 100 km/h (ô tô trên cao tốc) 3 m/px. Có thể cố định một mức trong cài đặt (**ZOOM BẢN ĐỒ**).
   Vượt mốc 10 km/h mới zoom ra, xuống dưới mốc thì zoom vào lại ngay.
 
 ## Cài lên đồng hồ
@@ -69,6 +75,15 @@ iPhone (app Zepp)                                Đồng hồ Bip 6
      Điểm xuất phát trong link được bỏ qua, vì app luôn tính từ vị trí hiện tại.
 2. Chờ đồng hồ bắt GPS (ra chỗ thoáng). Lộ trình sẽ được tải về.
    Bấm **Đi tự do** (dưới điểm đến) để chỉ xem bản đồ quanh vị trí: xoay theo hướng đi, zoom theo tốc độ, không chỉ đường.
+
+   Khi đã có đường, cài đặt hiện **Các bước** của lộ trình và nút **Tạm dừng / Bắt đầu**. Tạm dừng hoặc bấm một bước:
+   đồng hồ hiện y như đang đứng 100 m trước chỗ đó (bản đồ, mũi tên vị trí, chỉ dẫn, tên đường, biển tốc độ, thời gian
+   còn lại; dòng trên cùng ghi "Xem trước") và đứng đó; rung vẫn báo theo vị trí thật.
+   Bấm **Bắt đầu** để quay lại theo vị trí của bạn.
+
+   Trong cài đặt: **HƯỚNG BẢN ĐỒ** xoay chiều đi tới chéo một góc (±30° hoặc ±60°) cho hợp góc nhìn đồng hồ trên tay;
+   **SỐ KHUNG HÌNH MỖI GIÂY** (1, 2, 4, 8 hoặc 16, mặc định 4) là số lần vẽ bản đồ mỗi giây, cả khi xoay/zoom; trên 1 thì giữa 2 lần GPS
+   vị trí được đoán trước theo tốc độ để bản đồ chạy mượt.
    Chọn điểm đến lúc đang đi tự do thì đồng hồ chuyển sang dẫn đường; **Kết thúc chuyến đi** bỏ cả hai.
 3. Nên mở app Zepp trên iPhone trước khi đi để side service chạy.
 
@@ -109,7 +124,7 @@ trong khoảng 3–5 km/h (giới hạn 40–50: vượt 3; 60–70: vượt 4; 
 ## Lưu ý
 
 - Màn hình đồng hồ được giữ sáng suốt khi dẫn đường. Nếu màn hình tắt thì app không chạy, nên không rung báo rẽ được. Pin sẽ tụt nhanh hơn bình thường.
-- Valhalla (FOSSGIS) và OSRM là server công cộng miễn phí, chỉ nên dùng cá nhân với lượng truy vấn nhỏ.
+- Valhalla (FOSSGIS) và OSRM là server công cộng miễn phí, chỉ nên dùng cá nhân với lượng truy vấn nhỏ. Có thể dùng server Valhalla riêng (cài đặt › **MÁY CHỦ TÌM ĐƯỜNG**); không kết nối được thì app quay về server công cộng.
 - Dữ liệu: © OpenStreetMap contributors (ODbL); Overture Maps Foundation (địa điểm, CDLA Permissive 2.0 và ODbL tuỳ nguồn).
 - Chữ tên đường trên bản đồ: hình chữ lấy từ font Be Vietnam Pro SemiBold (SIL Open Font License 1.1,
   [scripts/fonts/](scripts/fonts/)) bằng `python3 scripts/build-glyphs.py <font.ttf>` → [page/glyphs.js](page/glyphs.js).

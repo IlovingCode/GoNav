@@ -182,6 +182,9 @@ function roundCorners(pts, r, steps) {
 // (the same shape grown ~3 px on every side, about the incenter)
 const RIDER = roundCorners([[0, -19], [13, 12], [-13, 12]], 3, 3)
 const RIDER_EDGE = roundCorners([[0, -26.8], [17.5, 15], [-17.5, 15]], 5, 3)
+// previewing a step: a red dot of this radius (px) with a white ring
+const PREVIEW_DOT = 11
+const PREVIEW_RED = 0xea4335
 
 export function drawMap(canvas, nav, state, view) {
   const { w, h, cx: ox, cy: oy, metersPerPx, rotation } = view
@@ -411,8 +414,15 @@ export function drawMap(canvas, nav, state, view) {
     view.labeler.draw(canvas, { ...view.labels, toScreen, rot, mpp: metersPerPx, w, h, color: C.label })
   }
 
+  // previewing a step (the page's startPreview): a red dot where the rider would stand,
+  // so it can't be taken for the real position
+  if (view.preview) {
+    canvas.drawCircle({ center_x: ox, center_y: oy, radius: PREVIEW_DOT + 3, color: C.meEdge })
+    canvas.drawCircle({ center_x: ox, center_y: oy, radius: PREVIEW_DOT, color: PREVIEW_RED })
+    return
+  }
   // rider marker: triangle pointing along the heading, relative to the turned map
-  const mr = (((state.heading === null ? rotation : state.heading) - rotation) * Math.PI) / 180
+  const mr = ((state.heading === null ? view.tilt || 0 : state.heading - rotation) * Math.PI) / 180
   const mc = Math.cos(mr)
   const ms = Math.sin(mr)
   const corner = (x, y) => ({ x: Math.round(ox + x * mc - y * ms), y: Math.round(oy + x * ms + y * mc) })

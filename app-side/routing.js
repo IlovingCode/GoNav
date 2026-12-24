@@ -3,8 +3,35 @@ import { encodeCoords } from '../shared/route.js'
 import { limitRuns } from '../shared/speedlimit.js'
 
 // Valhalla (FOSSGIS public server, no key). Its motor_scooter profile keeps
-// motorbikes off cao tốc; the public OSRM server can't exclude motorways at all.
-const VALHALLA = 'https://valhalla1.openstreetmap.de/route'
+// motorbikes off cao tốc, `auto` is for cars; the public OSRM server can't exclude
+// motorways at all.
+// the public server; a server of one's own can stand in for it (app-side/index.js)
+export const VALHALLA_BASE = 'https://valhalla1.openstreetmap.de'
+
+// "https://my.host:8002/route/" -> "https://my.host:8002"; empty -> the public server
+export function valhallaBase(server) {
+  const s = String(server || '').trim().replace(/\/+$/, '').replace(/\/(route|trace_attributes)$/, '')
+  if (!s) return VALHALLA_BASE
+  return /^https?:\/\//.test(s) ? s : `http://${s}`
+}
+
+// POST to `path` on the rider's server; when that can't be reached, the public one
+async function valhalla(fetch, server, path, body) {
+  const base = valhallaBase(server)
+  const post = (b) =>
+    fetch({
+      url: `${b}/${path}`,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
+      body,
+    })
+  if (base === VALHALLA_BASE) return post(base)
+  try {
+    return await post(base)
+  } catch (e) {
+    return post(VALHALLA_BASE)
+  }
+}
 const USER_AGENT = 'GoNav/0.1 (personal Zepp OS mini app)'
 const MAX_POINTS = 3000
 
@@ -193,14 +220,16 @@ function stopIndices(points, stops) {
 
 // stops: [{lat, lon, name, via?}] still ahead, destination last.
 // offset: how many stops of the full trip were already passed (echoed back as w0).
-export async function fetchRoute(fetch, from, stops, avoidMotorway, offset = 0) {
+// server: the Valhalla server picked in the settings (valhallaBase), or none
+// car: route a car (avoidMotorway then keeps it off cao tốc where it can), not a motorbike
+export async function fetchRoute(fetch, from, stops, avoidMotorway, offset = 0, server, car = false) {
   let take = stops.length
   while (take > 1 && straightLength(from, stops.slice(0, take)) * DETOUR > CHUNK_M) take--
 
   for (; take >= 1; take--) {
     const chunk = stops.slice(0, take)
     try {
-      const route = await valhallaRoute(fetch, from, chunk, avoidMotorway)
+      const route = await valhallaRoute(fetch, from, chunk, avoidMotorway, server, car)
       return finishRoute(route, from, stops, chunk, offset)
     } catch (e) {
       if (!e.tooFar) throw e
@@ -210,7 +239,7 @@ export async function fetchRoute(fetch, from, stops, avoidMotorway, offset = 0) 
   // even the next stop is too far: drive toward it along OSRM's corridor
   const point = await corridorWaypoint(fetch, from, stops[0])
   if (!point) throw new Error('Không tìm được đường')
-  const route = await valhallaRoute(fetch, from, [{ ...point, via: true }], avoidMotorway)
+  const route = await valhallaRoute(fetch, from, [{ ...point, via: true }], avoidMotorway, server, car)
   return finishRoute(route, from, stops, [], offset, point)
 }
 
@@ -234,8 +263,8 @@ function finishRoute(route, from, stops, chunk, offset, corridorEnd) {
   return result
 }
 
-async function valhallaRoute(fetch, from, stops, avoidMotorway) {
-  const costing = avoidMotorway ? 'motor_scooter' : 'motorcycle'
+async function valhallaRoute(fetch, from, stops, avoidMotorway, server, car) {
+  const costing = car ? 'auto' : avoidMotorway ? 'motor_scooter' : 'motorcycle'
   const last = stops.length - 1
   const query = {
     locations: [
@@ -249,17 +278,13 @@ async function valhallaRoute(fetch, from, stops, avoidMotorway) {
     ],
     costing,
     // default scooter top speed is 45 km/h; 70 gives realistic ETAs on quốc lộ
-    costing_options: { motor_scooter: { top_speed: 70 } },
+    // a car avoiding cao tốc: use_highways 0 takes them only where there's no other way
+    costing_options: { motor_scooter: { top_speed: 70 }, auto: { use_highways: car && avoidMotorway ? 0 : 1 } },
     directions_options: { units: 'kilometers', language: 'vi-VN' },
   }
   // POST, not ?json=: the Zepp app on iPhone encodes the URL again and Valhalla then
   // "Failed to parse json request"
-  const res = await fetch({
-    url: VALHALLA,
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
-    body: JSON.stringify(query),
-  })
+  const res = await valhalla(fetch, server, 'route', JSON.stringify(query))
   const data = parseBody(res)
   if (!data || !data.trip) {
     const msg = data && data.error_code === 442 ? 'Không tìm được đường' : 'Lỗi tính đường'
@@ -292,7 +317,7 @@ async function valhallaRoute(fetch, from, stops, avoidMotorway) {
 // turns that into limits. Done in pieces to stay under the public server's limits.
 const TRACE_PIECE_M = 120000
 
-export async function fetchSpeedLimits(fetch, points) {
+export async function fetchSpeedLimits(fetch, points, server, car = false) {
   const runs = []
   let start = 0
   while (start < points.length - 1) {
@@ -303,14 +328,14 @@ export async function fetchSpeedLimits(fetch, points) {
       end++
     }
     const piece = points.slice(start, end + 1)
-    const res = await fetch({
-      url: VALHALLA.replace('/route', '/trace_attributes'),
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
-      body: JSON.stringify({
+    const res = await valhalla(
+      fetch,
+      server,
+      'trace_attributes',
+      JSON.stringify({
         shape: piece.map(([lat, lon]) => ({ lat, lon })),
         shape_match: 'map_snap',
-        costing: 'motor_scooter',
+        costing: car ? 'auto' : 'motor_scooter',
         filters: {
           attributes: [
             'edge.speed_limit',
@@ -323,9 +348,9 @@ export async function fetchSpeedLimits(fetch, points) {
           action: 'include',
         },
       }),
-    })
+    )
     const data = parseBody(res)
-    const pieceRuns = data && data.edges ? limitRuns(data, piece) : [[0, 0, 1]]
+    const pieceRuns = data && data.edges ? limitRuns(data, piece, car) : [[0, 0, 1]]
     for (const [idx, limit, est] of pieceRuns) {
       const prev = runs[runs.length - 1]
       if (prev && prev[1] === limit && prev[2] === est) continue

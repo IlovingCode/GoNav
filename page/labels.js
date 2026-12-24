@@ -17,14 +17,14 @@ import { GLYPHS } from './glyphs.js'
 // and new place. No new names are placed while zooming.
 
 // one em in px (16 is about the smallest readable on the watch)
-const SIZE = 16
+const SIZE = 20
 const MAX_LABELS = 2
 // the road's direction under a letter is taken over this many px around it
 const CHORD_PX = 8
 // the baseline this far below the road line (in em): the letters sit across the road
 const BASELINE = 0.33
 // a name starts this far (px) from the route along its road
-const OFF_ROUTE_PX = 14
+const OFF_ROUTE_PX = 20
 // crossings closer than this ahead are about to be passed: no new name for them
 const SOON_M = 20
 // a crossing whose name had no room is tried again after this long (the map moved)

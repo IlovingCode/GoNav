@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ALERTS, turnAlert } from '../shared/haptics.js'
+import { ALERTS, OFF, SCENE_TIMES, alertFor, turnAlert } from '../shared/haptics.js'
 import { createOverspeedMonitor } from '../shared/speedlimit.js'
 
 test('only built-in scenes, each alert a different one, none of the 20 ms SHORT_* scenes', () => {
@@ -15,7 +15,17 @@ test('only built-in scenes, each alert a different one, none of the 20 ms SHORT_
 
 test('the "soon" and "now" turn buzzes feel different', () => {
   assert.notEqual(turnAlert('soon').scene, turnAlert('now').scene)
-  assert.equal(turnAlert('now'), ALERTS.turnNow)
+  assert.deepEqual(turnAlert('now'), ALERTS.turnNow)
+})
+
+test('a scene per event from the settings, its own timing, or none', () => {
+  const vibes = { turnSoon: 'NOTIFICATION', overspeed: OFF, offRoute: 'NOPE' }
+  assert.deepEqual(turnAlert('soon', vibes), { scene: 'NOTIFICATION', durationMs: 800, stopAfterMs: 1000 })
+  // not chosen, or an unknown name: the default
+  assert.deepEqual(turnAlert('now', vibes), ALERTS.turnNow)
+  assert.deepEqual(alertFor('offRoute', vibes), ALERTS.offRoute)
+  assert.equal(alertFor('overspeed', vibes), null)
+  Object.values(SCENE_TIMES).forEach(([d, stop]) => assert.ok(stop >= d))
 })
 
 test('an overspeed alert that could not be delivered is retried', () => {

@@ -123,3 +123,14 @@ test('overspeed: one buzz per episode after 3 fixes over limit + margin', () => 
   assert.deepEqual(buzz, [false, false, false, true, false, false, false, false, false, true])
   assert.equal(m.check(90, null, 999999), false)
 })
+
+test('a car: Thông tư 38 car limits outside towns, OSM tags as they are, cao tốc 90 unsigned', () => {
+  assert.equal(legalLimit(true, true, true), 60)
+  assert.equal(legalLimit(true, false, true), 50)
+  assert.equal(legalLimit(false, true, true), 90)
+  assert.equal(legalLimit(false, false, true), 80)
+  assert.deepEqual(edgeLimit({ speed_limit: 80, traversability: 'both', density: 2 }, true), [80, false])
+  assert.deepEqual(edgeLimit({ traversability: 'forward', road_class: 'motorway', lane_count: 2, density: 1 }, true), [90, true])
+  assert.deepEqual(edgeLimit({ speed_limit: 120, traversability: 'forward', road_class: 'motorway', lane_count: 3 }, true), [120, false])
+  assert.deepEqual(edgeLimit({ traversability: 'both', density: 9 }, true), [50, true])
+})

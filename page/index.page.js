@@ -4,6 +4,8 @@ import {
   Geolocation,
   Vibrator,
   VIBRATOR_SCENE_DURATION,
+  VIBRATOR_SCENE_DURATION_LONG,
+  VIBRATOR_SCENE_NOTIFICATION,
   VIBRATOR_SCENE_STRONG_REMINDER,
   VIBRATOR_SCENE_CALL,
   VIBRATOR_SCENE_TIMER,
@@ -23,10 +25,12 @@ import { tilesWanted, bufferAhead } from '../shared/tiles.js'
 import { CELL_M, cellsAlong, projector } from '../shared/cells.js'
 import { connectStatus } from '@zos/ble'
 import { limitAt, createSpeedometer, createOverspeedMonitor } from '../shared/speedlimit.js'
-import { ALERTS, turnAlert } from '../shared/haptics.js'
+import { alertFor, turnAlert } from '../shared/haptics.js'
 
 const SCENES = {
   DURATION: VIBRATOR_SCENE_DURATION,
+  DURATION_LONG: VIBRATOR_SCENE_DURATION_LONG,
+  NOTIFICATION: VIBRATOR_SCENE_NOTIFICATION,
   STRONG_REMINDER: VIBRATOR_SCENE_STRONG_REMINDER,
   CALL: VIBRATOR_SCENE_CALL,
   TIMER: VIBRATOR_SCENE_TIMER,
@@ -84,26 +88,42 @@ const W = px(390)
 const H = px(450)
 // rider sits low, just above the next-turn block, so more of the road ahead is visible
 const RIDER_Y = px(280)
-// map turns and zooms towards its targets gradually, like Google Maps: an animation
-// ticking every VIEW_TICK_MS covers VIEW_EASE of what is left each tick, until within
-// ROTATE_DONE_DEG / ZOOM_DONE. Without animation the map is drawn only on a new fix.
-const VIEW_TICK_MS = 250
-// ~90% of a turn or zoom step in 1 s, settled in under 2 s
-const VIEW_EASE = 0.44
+// with the map tilted (settings: mapTilt), the rider moves this far sideways, away from
+// where the road ahead points, times sin(tilt)
+const TILT_SHIFT_X = px(120)
+// map turns and zooms towards its targets at an even pace, on frames drawn `fps` times
+// a second (settings: frames, 1/2/4/8/16): a new target is reached VIEW_ANIM_MS later, the same
+// share of the way each frame. Between fixes the frames also move the rider on by the
+// speed (predicted, at most PREDICT_MAX_MS past the fix). With nothing to animate and
+// fps 1 the map is drawn only on a new fix.
+const DEFAULT_FPS = 4
+const VIEW_ANIM_MS = 1000
+const PREDICT_MAX_MS = 1500
+// a step tapped in the phone's list (or paused there): shown as if the rider stood this
+// far before it, until Start is pressed, with the cells PREVIEW_AROUND_M either side
+const PREVIEW_BEFORE_M = 100
+const PREVIEW_AROUND_M = 600
 const ROTATE_DONE_DEG = 2
 // zoom steps with the speed only: [up to km/h, meters per pixel]. Moving between steps
 // is eased like the rotation. Zooming out waits until ZOOM_UP_MARGIN_KMH past the
 // boundary (riding right at 50 doesn't flip the zoom back and forth); zooming back in
 // happens as soon as the speed drops under it.
 const ZOOM_STEPS = [
-  [20, 1],
-  [50, 2],
-  [80, 3],
-  [Infinity, 4],
+  [20, 0.5],
+  [50, 1],
+  [80, 1.5],
+  [100, 2],
+  // a car on cao tốc
+  [Infinity, 3],
 ]
 const ZOOM_UP_MARGIN_KMH = 10
-// meters per px of each zoom step, for the street names (page/labels.js)
-const ZOOM_STEP_MPP = ZOOM_STEPS.map((z) => z[1])
+// Street names have 4 tiers (page/labels.js, scripts/road-names.mjs): tier n shows at
+// label steps 1..n. The two nearest zoom steps share label step 1, so each tier shows one
+// zoom step further out: every name at 0.5-1 m/px, ĐH and streets to 1.5, ĐT to 2,
+// QL/CT at every zoom. Meters per px of each label step: its farthest zoom step, where
+// names are kept apart
+const labelStep = (zoomStep) => Math.max(1, zoomStep || 0)
+const ZOOM_STEP_MPP = ZOOM_STEPS.slice(1).map((z) => z[1])
 const ZOOM_DONE = 0.03
 // skip a map redraw while the rider moved less than this on screen and the map and
 // marker turned less than this
@@ -120,11 +140,11 @@ const ROTATE_AHEAD_M = 40
 // Content keeps CORNER_PAD from the screen edges near its rounded corners.
 const CORNER_PAD = px(30)
 const TOP_Y = px(8)
-const TOP_SIZE = px(22)
-const TOP_H = px(30)
+const TOP_SIZE = px(24)
+const TOP_H = px(33)
 const SIGN = px(64)
 const SIGN_X = px(14)
-const SIGN_Y = px(130)
+const SIGN_Y = px(90)
 const SIGN_SIZE = px(28)
 const SPEED_Y = SIGN_Y + SIGN + px(10)
 const SPEED_SIZE = px(28)
@@ -282,6 +302,8 @@ Page(
       themeMode: 'auto',
       theme: 'dark',
       themeCheckedAt: 0,
+      // scene per event from the settings (shared/haptics.js alertFor)
+      vibes: {},
       // last setStatus() message, to redraw it in a new theme
       statusArgs: null,
       // free ride: no destination, the map around the rider (startFree)
@@ -299,7 +321,21 @@ Page(
       // map rotation shown now, and the direction it is easing towards (degrees from north)
       mapRotation: null,
       rotationTarget: null,
+      // degrees the travel direction is drawn turned from straight up, clockwise (the
+      // settings' mapTilt: a watch on the wrist read at an angle); the rider's x for it
+      tilt: 0,
+      riderX: W / 2,
+      // map frames a second (settings: frames); the map is turning or zooming
+      fps: DEFAULT_FPS,
+      easing: false,
+      // ZOOM_STEPS index fixed in the settings (zoom), -1: by the speed
+      fixedZoom: -1,
+      // frames left to reach the targets, and the targets they were counted for
+      animLeft: 0,
+      animTo: null,
       arrived: false,
+      // {i, idx, along, keys}: the step shown instead of the rider (startPreview)
+      preview: null,
     },
 
     build() {
@@ -348,7 +384,14 @@ Page(
       this.fake = fake
       this.fakeTimer = setInterval(() => {
         const s = this.state
-        if (!s.nav) return
+        if (!s.nav) {
+          // stand at FAKE_DRIVE.from without waiting for a real fix (indoors there is none)
+          if (FAKE_DRIVE.from) {
+            s.lastFixAt = Date.now()
+            this.handleFix(FAKE_DRIVE.from)
+          }
+          return
+        }
         if (fake.route !== s.route) {
           // a new route starts where the rider is; the first one may start further on
           const end = s.nav.cum[s.nav.cum.length - 1]
@@ -421,7 +464,7 @@ Page(
       this.speedDisc.setProperty(prop.VISIBLE, false)
       this.speedText = createWidget(widget.TEXT, {
         x: SIGN_X,
-        y: SPEED_Y + px(6),
+        y: SPEED_Y + px(10),
         w: SIGN,
         h: px(34),
         color: 0xffffff,
@@ -432,7 +475,7 @@ Page(
       })
       this.kmhText = createWidget(widget.TEXT, {
         x: SIGN_X,
-        y: SPEED_Y + px(38),
+        y: SPEED_Y + px(42),
         w: SIGN,
         h: px(16),
         color: 0xffffff,
@@ -624,6 +667,7 @@ Page(
       this.state.nav = createNavigator(route)
       // the old state indexes the old route's points
       this.state.lastState = null
+      this.endPreview(true)
       this.state.arrived = false
       this.state.arrowKey = ''
       this.state.crossings = []
@@ -640,38 +684,53 @@ Page(
       if (s.crossingsAsking || !s.connected || s.crossingsTo - along > CROSSINGS_REFILL_M) return
       const from = Math.max(along, s.crossingsTo)
       const to = from + CROSSINGS_AHEAD_M
-      if (from >= nav.cum[nav.cum.length - 1]) return
-      let i = 0
-      while (i < nav.cum.length - 1 && nav.cum[i + 1] <= from) i++
-      const pts = []
-      for (let k = i; k < nav.coords.length && (k === i || nav.cum[k - 1] < to); k++) pts.push(nav.coords[k])
-      if (pts.length < 2) return
-      const route = s.route
+      const asked = this.askCrossings(from, to)
+      if (!asked) return
       s.crossingsAsking = true
-      this.request({ method: 'crossings', params: { pts, from: nav.cum[i] } }, { timeout: 30000 })
+      asked
         .then((res) => {
-          // a new route meanwhile: these belong to the old one
-          if (s.route !== route || !res) return
+          if (!res) return
           const keep = s.crossings.filter((c) => c.along > along - 100)
-          for (const c of res.crossings || []) {
+          for (const c of res.crossings) {
             if (keep.some((k) => k.text === c.text && Math.abs(k.along - c.along) < 1)) continue
-            keep.push({
-              along: c.along,
-              text: c.text,
-              step: c.step,
-              at: projectPoint(nav.projected, c.at),
-              path: measurePath(c.road.map((p) => projectPoint(nav.projected, p))),
-              busy: c.busy,
-            })
+            keep.push(c)
           }
           keep.sort((a, b) => a.along - b.along)
           s.crossings = keep
-          s.crossingsTo = Math.max(s.crossingsTo, res.to || to)
+          s.crossingsTo = Math.max(s.crossingsTo, res.to)
         })
         .catch(() => {})
         .finally(() => {
           s.crossingsAsking = false
         })
+    },
+
+    // The named roads crossing the route from `from` to `to` meters along it, ready for
+    // the labeler: a promise of {crossings, to}, null once the route changed meanwhile;
+    // or null when there is nothing to ask
+    askCrossings(from, to) {
+      const s = this.state
+      const nav = s.nav
+      if (from >= nav.cum[nav.cum.length - 1]) return null
+      let i = 0
+      while (i < nav.cum.length - 1 && nav.cum[i + 1] <= from) i++
+      const pts = []
+      for (let k = i; k < nav.coords.length && (k === i || nav.cum[k - 1] < to); k++) pts.push(nav.coords[k])
+      if (pts.length < 2) return null
+      const route = s.route
+      return this.request({ method: 'crossings', params: { pts, from: nav.cum[i] } }, { timeout: 30000 }).then((res) => {
+        // a new route meanwhile: these belong to the old one
+        if (s.route !== route || !res) return null
+        const crossings = (res.crossings || []).map((c) => ({
+          along: c.along,
+          text: c.text,
+          step: c.step,
+          at: projectPoint(nav.projected, c.at),
+          path: measurePath(c.road.map((p) => projectPoint(nav.projected, p))),
+          busy: c.busy,
+        }))
+        return { crossings, to: res.to || to }
+      })
     },
 
     // Cells keep their frame across reroutes, so the ones held stay valid; only the
@@ -703,7 +762,7 @@ Page(
       const now = Date.now()
       // not while the map is turning or zooming (it redraws on every tick then): receiving
       // a reply runs on the same thread as drawing
-      if (now - s.cellAskedAt < CELL_ASK_EVERY_MS || s.cellsPending.size || this.viewTimer) return
+      if (now - s.cellAskedAt < CELL_ASK_EVERY_MS || s.cellsPending.size || s.easing) return
       s.cellAskedAt = now
       const wanted = tilesWanted(s.cellList, along)
       const keep = new Set(wanted.map((t) => t.key))
@@ -719,7 +778,7 @@ Page(
     feedFreeCells(pos) {
       const s = this.state
       const now = Date.now()
-      if (now - s.cellAskedAt < CELL_ASK_EVERY_MS || s.cellsPending.size || this.viewTimer) return
+      if (now - s.cellAskedAt < CELL_ASK_EVERY_MS || s.cellsPending.size || s.easing) return
       s.cellAskedAt = now
       const [x, y] = projector(s.cellFrame).toXY(pos)
       const near = (key, max) => {
@@ -746,9 +805,10 @@ Page(
     },
 
     // ask the phone for the cells of `wanted` not held yet, in order, while the buffer has room
-    askCells(wanted) {
+    // force: past MAP_BUFFER_KB (a preview's few cells)
+    askCells(wanted, force) {
       const s = this.state
-      if (!s.connected || s.mapBytes > MAP_BUFFER_KB * 1024) return
+      if (!s.connected || (!force && s.mapBytes > MAP_BUFFER_KB * 1024)) return
       const keys = []
       let chars = 0
       for (const k of wanted) {
@@ -784,7 +844,7 @@ Page(
       const s = this.state
       if (!s.cellFrame) return []
       const [x, y] = projector(s.cellFrame).toXY(pos)
-      const rot = ((s.mapRotation || 0) * Math.PI) / 180
+      const rot = (this.shownRotation() * Math.PI) / 180
       const c = Math.cos(rot)
       const sn = Math.sin(rot)
       // the rider is drawn on the road, a few dozen meters from the GPS fix
@@ -796,7 +856,7 @@ Page(
       let y1 = y
       for (const [px, py] of [[-mpx, -mpx], [W + mpx, -mpx], [-mpx, H + mpx], [W + mpx, H + mpx]]) {
         // screen px from the rider -> meters east / north (map.js turns the other way)
-        const u = (px - W / 2) * s.mpp
+        const u = (px - s.riderX) * s.mpp
         const v = (RIDER_Y - py) * s.mpp
         const ex = u * c + v * sn
         const ey = -u * sn + v * c
@@ -815,7 +875,7 @@ Page(
         for (const [kx, ky] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
           const ex = (cx + kx) * CELL_M - x
           const ey = (cy + ky) * CELL_M - y
-          const sx = W / 2 + (ex * c - ey * sn) / s.mpp
+          const sx = s.riderX + (ex * c - ey * sn) / s.mpp
           const sy = RIDER_Y - (ex * sn + ey * c) / s.mpp
           if (sx < -mpx) left++
           if (sx > W + mpx) right++
@@ -900,15 +960,16 @@ Page(
       if (!s.connected) this.renderConnection()
 
       const limit = st.offRoute || st.arrived ? null : limitAt(s.route.v, st.snapped.index)
-      this.renderSpeed(speed, limit)
+      // previewing: the sign where the preview stands
+      this.renderSpeed(speed, s.preview ? limitAt(s.route.v, s.preview.state.snapped.index) : limit)
       const tooFast = this.overspeed.check(speed, limit && limit.limit, now)
 
       // arrival was already announced with the two turn buzzes, like any turn
       if (st.arrived) s.arrived = true
       if (st.alert) {
-        this.buzz(turnAlert(st.alert), 3)
+        this.buzz(turnAlert(st.alert, s.vibes), 3)
         if (tooFast) this.overspeed.retry()
-      } else if (tooFast && !this.buzz(ALERTS.overspeed, 1)) {
+      } else if (tooFast && !this.buzz(alertFor('overspeed', s.vibes), 1)) {
         this.overspeed.retry()
       }
 
@@ -920,7 +981,7 @@ Page(
         (!s.askedFrom || distance(pos, s.askedFrom) > REROUTE_MOVED_M)
       ) {
         s.lastReroute = Date.now()
-        this.buzz(ALERTS.offRoute, 2)
+        this.buzz(alertFor('offRoute', s.vibes), 2)
         this.requestRoute(pos)
       }
 
@@ -980,18 +1041,52 @@ Page(
 
     // the side service pings us when a new destination is picked in settings
     onCall(data) {
-      if (data && data.method === 'theme') return this.setThemeMode(data.params && data.params.theme)
+      if (data && data.method === 'prefs') return this.setPrefs(data.params)
+      if (data && data.method === 'preview') {
+        const s = this.state
+        const p = data.params || {}
+        if (!s.route || s.route.at !== p.at) return
+        // paused without a step: stay on the one shown, or show the next one
+        if (p.i >= 0) this.startPreview(p.i)
+        else if (!s.preview) this.startPreview(s.lastState && s.lastState.stepIndex >= 0 ? s.lastState.stepIndex : 1)
+        return
+      }
+      if (data && data.method === 'follow') return this.endPreview()
       if (data && data.method === 'dest' && this.state.lastPos && !this.state.requesting) {
         this.requestRoute(this.state.lastPos, null, true)
       }
     },
 
     askTheme() {
-      this.request({ method: 'theme' }, { timeout: 10000 })
-        .then((res) => this.setThemeMode(res && res.theme))
+      this.request({ method: 'prefs' }, { timeout: 10000 })
+        .then((res) => this.setPrefs(res))
         .catch(() => {
           this.themeTimer = setTimeout(() => this.askTheme(), THEME_RETRY_MS)
         })
+    },
+
+    // the settings' theme and vibration scenes ({theme, vibes}), asked or pushed
+    setPrefs(prefs) {
+      const s = this.state
+      s.vibes = (prefs && prefs.vibes) || {}
+      const tilt = Math.max(-90, Math.min(90, Number(prefs && prefs.tilt) || 0))
+      if (tilt !== s.tilt) {
+        // turn the map by the difference now, no easing
+        const d = tilt - s.tilt
+        if (s.mapRotation !== null) s.mapRotation = (s.mapRotation - d + 360) % 360
+        if (s.rotationTarget !== null) s.rotationTarget = (s.rotationTarget - d + 360) % 360
+        s.tilt = tilt
+        s.riderX = Math.round(W / 2 - Math.sin((tilt * Math.PI) / 180) * TILT_SHIFT_X)
+        this.renderMap(true)
+      }
+      s.fps = Math.max(1, Math.min(16, Math.round(Number(prefs && prefs.frames)) || DEFAULT_FPS))
+      const fixed = ZOOM_STEPS.findIndex((z) => z[1] === Number(prefs && prefs.zoom))
+      if (fixed !== s.fixedZoom) {
+        s.fixedZoom = fixed
+        const st = s.preview ? s.preview.state : s.lastState
+        if (st) this.aimMap(st)
+      }
+      this.setThemeMode(prefs && prefs.theme)
     },
 
     setThemeMode(mode) {
@@ -1036,11 +1131,14 @@ Page(
     },
 
     render(st) {
-      const step = st.step
       if (this.state.instrTall) {
         this.state.instrTall = false
         if (this.shown) this.shown.instrText = null
       }
+      // previewing a step: its own standing state, whatever the GPS says
+      const preview = this.state.preview
+      if (preview) st = preview.state
+      const step = st.step
       if (st.arrived) {
         this.drawArrow({ type: 'arrive' }, 'arrive')
         this.setText('distText', '', COLOR.text)
@@ -1066,15 +1164,106 @@ Page(
       // a long trip is fetched in chunks: past this chunk the rest is only a straight-line
       // guess, often well short on winding roads, so mark it as approximate
       const approx = this.state.route.partial ? '~' : ''
-      const foot = `${approx}${formatDuration(st.remainingTime)} · ${approx}${formatDistance(st.remaining)} · ${approx}${formatClock(eta)}`
+      const left = `${approx}${formatDuration(st.remainingTime)} · ${approx}${formatDistance(st.remaining)}`
+      // previewing: say so instead of the arrival time (which would be a guess from now);
+      // the rest of the screen looks like riding
+      const foot = preview ? `Xem trước · ${left}` : `${left} · ${approx}${formatClock(eta)}`
       this.setText('footText', foot, COLOR.text)
       this.aimMap(st)
       this.renderMap()
     },
 
+    // A step tapped in the phone's list, or Pause there (app-side 'preview'): everything
+    // shows as if the rider stood PREVIEW_BEFORE_M before it on the route (map, marker,
+    // turn block, names, speed sign, time left) until Start; navigation (and its buzzes)
+    // carries on underneath
+    startPreview(i) {
+      const s = this.state
+      const nav = s.nav
+      if (!nav || !nav.steps[i]) return
+      this.endPreview(true)
+      const p = { i, state: this.standingAt(i), keys: [], crossings: [] }
+      const along = p.state.along
+      // the cells around it, nearest first; dropped again afterwards so the buffer stays
+      // for the road ahead of the rider
+      const mid = (t) => Math.abs((t.from + t.to) / 2 - along)
+      p.keys = s.cellList
+        .filter((t) => t.to >= along - PREVIEW_AROUND_M && t.from <= along + PREVIEW_AROUND_M && !s.cells.has(t.key))
+        .sort((a, b) => mid(a) - mid(b))
+        .map((t) => t.key)
+      s.preview = p
+      this.askCells(p.keys, true)
+      // its street names: a fresh labeler (names come one a frame, so draw a few times)
+      this.previewLabeler = createLabeler()
+      const asked = this.askCrossings(along, along + CROSSINGS_AHEAD_M)
+      if (asked) {
+        asked
+          .then((res) => {
+            if (!res || s.preview !== p) return
+            p.crossings = res.crossings
+            this.renderMap(true)
+            setTimeout(() => s.preview === p && this.renderMap(true), 300)
+          })
+          .catch(() => {})
+      }
+      s.arrowKey = ''
+      this.render(p.state)
+    },
+
+    // What nav.update() would say for a rider PREVIEW_BEFORE_M before step i, on the
+    // route, heading along it (no alerts)
+    standingAt(i) {
+      const s = this.state
+      const nav = s.nav
+      const route = s.route
+      const cum = nav.cum
+      const total = cum[cum.length - 1]
+      const at = cum[Math.min(nav.steps[i].idx, cum.length - 1)]
+      const along = Math.max(0, at - PREVIEW_BEFORE_M)
+      let index = 0
+      while (index < cum.length - 2 && cum[index + 1] <= along) index++
+      const t = cum[index + 1] > cum[index] ? (along - cum[index]) / (cum[index + 1] - cum[index]) : 0
+      const a = nav.coords[index]
+      const b = nav.coords[index + 1]
+      const remaining = total - along
+      return {
+        pos: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
+        heading: routeBearing(nav, index, along, ROTATE_AHEAD_M),
+        snapped: { index, along },
+        along,
+        offRoute: false,
+        arrived: false,
+        step: nav.steps[i],
+        stepIndex: i,
+        toNext: at - along,
+        chunkRemaining: remaining,
+        remaining: remaining + (route.rest || 0),
+        remainingTime: (total > 0 ? (route.dur * remaining) / total : 0) + (route.restDur || 0),
+      }
+    },
+
+    // back to the rider; quiet: the caller redraws
+    endPreview(quiet) {
+      const s = this.state
+      if (!s.preview) return
+      for (const k of s.preview.keys) {
+        const c = s.cells.get(k)
+        if (!c) continue
+        s.mapBytes -= cellBytes(c)
+        s.cells.delete(k)
+      }
+      s.preview = null
+      s.arrowKey = ''
+      if (quiet) return
+      if (s.lastState) this.render(s.lastState)
+      else this.renderMap(true)
+    },
+
     // Higher priority interrupts an alert still playing; lower/equal is dropped
     // so two alerts never blur together. Turn > off-route > speed.
+    // alert: null when the rider turned that event off; counts as delivered
     buzz(alert, priority) {
+      if (!alert) return true
       const now = Date.now()
       if (now < this.state.buzzUntil && priority <= this.state.buzzPriority) return false
       this.state.buzzUntil = now + alert.durationMs
@@ -1168,19 +1357,20 @@ Page(
     // animation's own ticks
     aimMap(st) {
       const s = this.state
-      if (s.speed >= ROTATE_MIN_KMH) {
+      // previewing: turned along the route there even when standing still
+      if (s.speed >= ROTATE_MIN_KMH || s.preview) {
         const target = st.offRoute
           ? st.heading
           : routeBearing(s.nav, st.snapped.index, st.along, ROTATE_AHEAD_M)
-        if (target !== null) s.rotationTarget = target
+        if (target !== null) s.rotationTarget = (target - s.tilt + 360) % 360
       }
       if (s.rotationTarget !== null && s.mapRotation === null) s.mapRotation = s.rotationTarget
 
       // speed picks the zoom step: out only once ZOOM_UP_MARGIN_KMH past a boundary,
-      // back in as soon as it is under it
-      let step = ZOOM_STEPS.findIndex(([upTo]) => s.speed < upTo)
+      // back in as soon as it is under it; or the one fixed in the settings
+      let step = s.fixedZoom >= 0 ? s.fixedZoom : ZOOM_STEPS.findIndex(([upTo]) => s.speed < upTo)
       const cur = s.zoomStep === undefined ? step : s.zoomStep
-      if (step > cur) {
+      if (step > cur && !(s.fixedZoom >= 0)) {
         // the farthest step whose lower boundary is cleared by the margin
         step = cur
         while (step + 1 < ZOOM_STEPS.length && s.speed >= ZOOM_STEPS[step][0] + ZOOM_UP_MARGIN_KMH) step++
@@ -1188,21 +1378,65 @@ Page(
       s.zoomStep = step
       s.mppTarget = ZOOM_STEPS[step][1]
 
-      const turning = () => s.rotationTarget !== null && Math.abs(angleDiff(s.rotationTarget, s.mapRotation)) > ROTATE_DONE_DEG
-      const zooming = () => Math.abs(s.mppTarget - s.mpp) > ZOOM_DONE
-      if (this.viewTimer || !(turning() || zooming())) return
-      this.viewTimer = setInterval(() => {
-        const t = turning()
-        const z = zooming()
-        if (!t && !z) {
-          clearInterval(this.viewTimer)
-          this.viewTimer = null
-          return
+      if (!this.viewTimer) this.nextFrame(1000 / s.fps)
+    },
+
+    // turning, zooming, or (fps over 1) moving on since the fix: draw a frame now and then
+    // and ease towards the targets. Each frame waits for the last one to be drawn.
+    nextFrame(delay) {
+      const s = this.state
+      const turning = s.rotationTarget !== null && Math.abs(angleDiff(s.rotationTarget, s.mapRotation)) > ROTATE_DONE_DEG
+      const zooming = Math.abs(s.mppTarget - s.mpp) > ZOOM_DONE
+      const moving = s.fps > 1 && !s.preview && s.speed >= ROTATE_MIN_KMH && Date.now() - s.lastFixAt < PREDICT_MAX_MS
+      s.easing = turning || zooming
+      if (!turning && !zooming && !moving) {
+        this.viewTimer = null
+        return
+      }
+      const tick = 1000 / s.fps
+      this.viewTimer = setTimeout(() => {
+        const start = Date.now()
+        if (s.easing) {
+          // a new target: VIEW_ANIM_MS of frames from where the map is now
+          const to = `${s.rotationTarget}|${s.mppTarget}`
+          if (to !== s.animTo || s.animLeft < 1) {
+            s.animTo = to
+            s.animLeft = Math.max(1, Math.round(VIEW_ANIM_MS / tick))
+          }
+          const share = 1 / s.animLeft
+          s.animLeft--
+          if (s.rotationTarget !== null) {
+            s.mapRotation = (s.mapRotation + angleDiff(s.rotationTarget, s.mapRotation) * share + 360) % 360
+          }
+          s.mpp += (s.mppTarget - s.mpp) * share
         }
-        if (t) s.mapRotation = (s.mapRotation + angleDiff(s.rotationTarget, s.mapRotation) * VIEW_EASE + 360) % 360
-        if (z) s.mpp += (s.mppTarget - s.mpp) * VIEW_EASE
         this.renderMap()
-      }, VIEW_TICK_MS)
+        this.nextFrame(Math.max(0, tick - (Date.now() - start)))
+      }, delay)
+    },
+
+    // the rider as drawn now: the last fix moved on by the speed since then (fps over 1),
+    // along the route when on it, else straight along the heading
+    shownState() {
+      const s = this.state
+      const p = s.preview
+      if (p) return p.state
+      const st = s.lastState
+      if (s.fps <= 1 || s.speed < ROTATE_MIN_KMH || !s.lastFixAt) return st
+      const m = ((s.speed / 3.6) * Math.min(Date.now() - s.lastFixAt, PREDICT_MAX_MS)) / 1000
+      if (m < 0.5) return st
+      if (s.nav && !st.offRoute) {
+        const cum = s.nav.cum
+        const along = Math.min(st.along + m, cum[cum.length - 1])
+        let i = st.snapped.index
+        while (i < cum.length - 2 && cum[i + 1] < along) i++
+        return { ...st, along, snapped: { ...st.snapped, index: i, along } }
+      }
+      if (st.heading === null) return st
+      const h = (st.heading * Math.PI) / 180
+      const lat = st.pos[0] + (m * Math.cos(h)) / 111195
+      const lon = st.pos[1] + (m * Math.sin(h)) / (111195 * Math.cos((st.pos[0] * Math.PI) / 180))
+      return { ...st, pos: [lat, lon] }
     },
 
     // Redraw the map, unless nothing visible changed since the last time: the rider moved
@@ -1210,13 +1444,13 @@ Page(
     // route state (standing at a light costs nothing). `force` for new map data or a new route.
     renderMap(force) {
       const s = this.state
-      const st = s.lastState
-      if ((!s.nav && !s.free) || !st) return
+      if ((!s.nav && !s.free) || (!s.lastState && !s.preview)) return
+      const st = this.shownState()
       const view = {
         along: st.along,
         lat: st.pos[0],
         lon: st.pos[1],
-        rot: s.mapRotation || 0,
+        rot: this.shownRotation(),
         heading: st.heading === null ? null : st.heading,
         mpp: s.mpp,
         off: st.offRoute,
@@ -1234,28 +1468,31 @@ Page(
         w: W,
         h: H,
         // rider sits low between the top bar and the footer (RIDER_Y)
-        cx: W / 2,
+        cx: s.riderX,
         cy: RIDER_Y,
         metersPerPx: s.mpp,
-        rotation: s.mapRotation || 0,
+        rotation: this.shownRotation(),
+        tilt: s.tilt,
         // tiles out to the farthest screen corner from the rider: all the turning map can show
-        layers: this.visibleCells(s.lastState.pos),
+        layers: this.visibleCells(st.pos),
         // cell meters -> route meters
         frame: s.frame,
         // free ride: the rider in the cells' own meters (no route frame)
         free: s.nav ? null : projector(s.cellFrame).toXY(st.pos),
         theme: s.theme,
+        // a red dot instead of the rider's triangle
+        preview: !!s.preview,
         // names of the roads the route crosses next (page/labels.js); on a free ride,
         // of those crossing the road being ridden
-        labeler: this.labeler,
-        labels: !s.nav && s.free ? this.freeLabels(st) : s.nav
+        labeler: s.preview ? this.previewLabeler : this.labeler,
+        labels: s.preview ? this.previewLabels() : !s.nav && s.free ? this.freeLabels(st) : s.nav
           ? {
               crossings: s.crossings,
               along: st.along,
               // the route ahead the screen can show, above the rider
               ahead: (RIDER_Y - TOP_Y - TOP_H) * s.mpp,
               // zoom steps 1-4, near to far (ZOOM_STEPS)
-              step: (s.zoomStep || 0) + 1,
+              step: labelStep(s.zoomStep),
               zooming: Math.abs(s.mppTarget - s.mpp) > ZOOM_DONE,
               mppTarget: s.mppTarget,
               stepMpp: ZOOM_STEP_MPP,
@@ -1263,6 +1500,28 @@ Page(
             }
           : null,
       })
+    },
+
+    // the bearing drawn straight up: before any heading, north tilted like the travel
+    // direction would be
+    shownRotation() {
+      const s = this.state
+      return s.mapRotation === null ? (360 - s.tilt) % 360 : s.mapRotation
+    },
+
+    // a previewed step: the names ahead of where the rider would stand
+    previewLabels() {
+      const s = this.state
+      return {
+        crossings: s.preview.crossings,
+        along: s.preview.state.along,
+        ahead: (RIDER_Y - TOP_Y - TOP_H) * s.mpp,
+        step: labelStep(s.zoomStep),
+        zooming: Math.abs(s.mppTarget - s.mpp) > ZOOM_DONE,
+        mppTarget: s.mppTarget,
+        stepMpp: ZOOM_STEP_MPP,
+        now: Date.now(),
+      }
     },
 
     // free ride: the crossings ahead in the rider's direction (how far ahead, worked out
@@ -1278,7 +1537,7 @@ Page(
         crossings: s.freeCrossings,
         along: 0,
         ahead: (RIDER_Y - TOP_Y - TOP_H) * s.mpp,
-        step: (s.zoomStep || 0) + 1,
+        step: labelStep(s.zoomStep),
         zooming: Math.abs(s.mppTarget - s.mpp) > ZOOM_DONE,
         mppTarget: s.mppTarget,
         stepMpp: ZOOM_STEP_MPP,
@@ -1294,7 +1553,7 @@ Page(
       }
       if (this.fixWatchdog) clearInterval(this.fixWatchdog)
       if (this.fakeTimer) clearInterval(this.fakeTimer)
-      if (this.viewTimer) clearInterval(this.viewTimer)
+      if (this.viewTimer) clearTimeout(this.viewTimer)
       if (this.stopTimer) clearTimeout(this.stopTimer)
       if (this.vibrator) this.vibrator.stop()
       resetDropWristScreenOff()
